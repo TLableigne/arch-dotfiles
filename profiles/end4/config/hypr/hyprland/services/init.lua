@@ -1,1 +1,2 @@
-require("hyprland/services/create_custom_config")
+-- Disabled: custom/ has been merged into hyprland/
+-- require("hyprland/services/create_custom_config")

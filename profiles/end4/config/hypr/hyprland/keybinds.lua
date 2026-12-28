@@ -1,25 +1,22 @@
 require("hyprland.lib")
 require("hyprland.variables")
-if is_file_exists(HOME .. "/.config/hypr/custom/variables.lua") then
-    require("custom.variables")
-end
 
 local qsScripts = "$HOME/.config/quickshell/$qsConfig/scripts"
 local hyprScripts = "$HOME/.config/hypr/hyprland/scripts"
 local qsIpcCall = "qs -c $qsConfig ipc call"
 local qsIsAlive = qsIpcCall .. " TEST_ALIVE"
 
-hl.bind("SUPER + SUPER_L", hl.dsp.global("quickshell:searchToggleRelease"), { description = "Shell: Toggle search" })
+--[[ hl.bind("SUPER + SUPER_L", hl.dsp.global("quickshell:searchToggleRelease"), { description = "Shell: Toggle search" })
 hl.bind("SUPER + SUPER_R", hl.dsp.global("quickshell:searchToggleRelease"))
 hl.bind("SUPER + SUPER_L", hl.dsp.exec_cmd(qsIsAlive .. " || pkill fuzzel || fuzzel"))
 hl.bind("SUPER + SUPER_R", hl.dsp.exec_cmd(qsIsAlive .. " || pkill fuzzel || fuzzel"))
 
-hl.bind("SUPER_L", hl.dsp.global("quickshell:workspaceNumber"), { ignore_mods = true, transparent = true })
-hl.bind("SUPER_R", hl.dsp.global("quickshell:workspaceNumber"), { ignore_mods = true, transparent = true })
-hl.bind("SUPER_L", hl.dsp.global("quickshell:workspaceNumber"),
-    { ignore_mods = true, transparent = true, release = true })
+--hl.bind("SUPER_L", hl.dsp.global("quickshell:workspaceNumber"), { ignore_mods = true, transparent = true })
+--hl.bind("SUPER_R", hl.dsp.global("quickshell:workspaceNumber"), { ignore_mods = true, transparent = true })
+--hl.bind("SUPER_L", hl.dsp.global("quickshell:workspaceNumber"),
+--    { ignore_mods = true, transparent = true, release = true })
 hl.bind("SUPER_R", hl.dsp.global("quickshell:workspaceNumber"),
-    { ignore_mods = true, transparent = true, release = true })
+    { ignore_mods = true, transparent = true, release = true }) ]]
 hl.bind("SUPER + Tab", hl.dsp.global("quickshell:overviewWorkspacesToggle"), { description = "Shell: Toggle overview" })
 hl.bind("SUPER + V", hl.dsp.global("quickshell:overviewClipboardToggle"))
 hl.bind("SUPER + Period", hl.dsp.global("quickshell:overviewEmojiToggle"))
@@ -353,7 +350,18 @@ hl.bind("SUPER + X", hl.dsp.exec_cmd(textEditor), { description = "App: Text edi
 hl.bind("CTRL + SUPER + V", hl.dsp.exec_cmd(volumeMixer), { description = "App: Volume mixer" })
 hl.bind("SUPER + I", hl.dsp.exec_cmd(settingsApp), { description = "App: Settings app" })
 hl.bind("CTRL + SHIFT + Escape", hl.dsp.exec_cmd(taskManager), { description = "App: Task manager" })
-
+hl.bind("SUPER + R", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/rl-picker.sh"), { description = "App: Rocket League account picker" })
+hl.bind("SUPER + U", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/gta6-picker.sh"), { description = "App: GTA VI preset picker" })
+hl.bind("SUPER + ALT + B", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/bitwarden-sudo"), { description = "App: Bitwarden (Sudo Unlock)" })
 --# Cursed stuff
 --## Make window not amogus large
 hl.bind("CTRL + SUPER + Backslash", hl.dsp.window.resize({ x = 640, y = 480, "exact" }))
+
+--##! User & hyprprofile
+hl.bind("CTRL+SUPER+ALT+Slash", hl.dsp.exec_cmd("xdg-open ~/.config/hypr/hyprland/keybinds.lua"), { description = "Edit user keybinds" })
+
+-- Live look switcher (hyprprofile)
+local hyprprofile = os.getenv("HOME") .. "/.local/bin/hyprprofile"
+hl.bind("SUPER + Y", hl.dsp.exec_cmd(hyprprofile .. " menu"), { description = "Pick a look" })
+hl.bind("SUPER + SHIFT + Y", hl.dsp.exec_cmd(hyprprofile .. " look next"), { description = "Next look" })
+hl.bind("SUPER + ALT + Y", hl.dsp.exec_cmd(hyprprofile .. " wallpaper next"), { description = "Next wallpaper" })

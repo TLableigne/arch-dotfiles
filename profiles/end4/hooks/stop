@@ -15,5 +15,6 @@ stop_match 'start_geoclue_agent'
 stop_match '__restore_video_wallpaper'
 # mpvpaper/swww-style video wallpapers the quickshell picker may have started
 stop_match 'mpvpaper'
+stop_match 'linux-wallpaperengine'
 
 exit 0

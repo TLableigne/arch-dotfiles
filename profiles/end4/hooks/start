@@ -22,9 +22,10 @@ spawn_sh 'dbus-update-activation-environment --all'
 spawn_once "qs -c $QS_CONFIG" qs -c "$QS_CONFIG"
 
 spawn_once 'gnome-keyring-daemon' gnome-keyring-daemon --start --components=secrets
-spawn_once 'hypridle' hypridle
+# spawn_once 'hypridle' hypridle
 spawn_once 'easyeffects' easyeffects --hide-window --service-mode
 spawn_once 'start_geoclue_agent' "$HOME/.config/hypr/hyprland/scripts/start_geoclue_agent.sh"
+spawn_once 'openrgb --server' openrgb --server
 
 # Clipboard history, one watcher per mime family, each poking quickshell so the
 # clipboard panel refreshes.
@@ -34,8 +35,8 @@ spawn_once_sh 'wl-paste --type image' \
   "wl-paste --type image --watch bash -c 'cliphist store && qs -c $QS_CONFIG ipc call cliphistService update'"
 
 # Video wallpaper restore, if the user set one through the quickshell picker.
-[[ -x $HOME/.config/hypr/custom/scripts/__restore_video_wallpaper.sh ]] &&
-  spawn "$HOME/.config/hypr/custom/scripts/__restore_video_wallpaper.sh"
+[[ -x $HOME/.config/hypr/hyprland/scripts/__restore_video_wallpaper.sh ]] &&
+  spawn "$HOME/.config/hypr/hyprland/scripts/__restore_video_wallpaper.sh"
 
 # Settings every look shares, re-asserted on the way in. The shell config is
 # not a managed path - it is the user's own file and stays put across a switch

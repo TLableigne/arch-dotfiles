@@ -3,7 +3,47 @@ hl.monitor({
     output = "",
     mode = "preferred",
     position = "auto",
-    scale = 1
+    scale = 1,
+    bitdepth = 10,
+    cm = "hdr",
+    sdrbrightness = 1.35,
+    sdrsaturation = 1.25,
+    sdr_min_luminance = 0.005,
+    sdr_max_luminance = 250
+})
+
+-- DP-2 - Samsung Odyssey G5 (LS27CG552EU), right-hand screen.
+-- Its EDID advertises 2560x1440@165 and the link will not hold it: it trains,
+-- drops, retrains, and the screen blinks on and off without stopping. 144 was
+-- tested by hand with `hyprctl eval` and is stable, so it is pinned here.
+-- If the link ever gets fixed - a better DP cable, or "DisplayPort Ver." set
+-- to 1.4 in the monitor's own OSD - put 165.00 back and see.
+hl.monitor({
+    output = "desc:Samsung Electric Company Odyssey G5 HK7X700216",
+    mode = "2560x1440@144.00",
+    position = "2560x0",
+    scale = 1,
+    bitdepth = 10,
+    cm = "hdr",
+    sdrbrightness = 1.35,
+    sdrsaturation = 1.25,
+    sdr_min_luminance = 0.005,
+    sdr_max_luminance = 250
+})
+
+-- DP-1 - Samsung Odyssey G7 (LC27G7xT), left-hand screen. 240 Hz is real on
+-- this panel and has been running without trouble.
+hl.monitor({
+    output = "desc:Samsung Electric Company LC27G7xT HNATC00176",
+    mode = "2560x1440@240.00",
+    position = "0x0",
+    scale = 1,
+    bitdepth = 10,
+    cm = "hdr",
+    sdrbrightness = 1.35,
+    sdrsaturation = 1.25,
+    sdr_min_luminance = 0.005,
+    sdr_max_luminance = 250
 })
 
 hl.gesture({
@@ -95,7 +135,7 @@ hl.config({
             enabled = true,
             range = 20,
             offset = {0, 2},
-            render_power = 10,
+            render_power = 4,
             color = "rgba(00000020)"
 
         },
@@ -255,12 +295,15 @@ hl.animation({
 hl.config({
     input = {
         kb_layout = "us",
+        kb_variant = "intl",
         numlock_by_default = true,
         repeat_delay = 250,
         repeat_rate = 35,
 
         follow_mouse = 1,
         off_window_axis_events = 2,
+        sensitivity = 0.2,       -- Entre -1.0 et 1.0 (0.0 par défaut)
+        accel_profile = "flat",  -- "flat" (sans accélération) ou "adaptive"
 
         touchpad = {
             natural_scroll = true,
@@ -296,10 +339,15 @@ hl.config({
         zoom_factor = 1,
         zoom_rigid = false,
         zoom_disable_aa = true,
-        hotspot_padding = 1
+        hotspot_padding = 1,
+        no_hardware_cursors = 1
     },
 
     xwayland = {
         force_zero_scaling = true
+    },
+    
+    render = {
+        cm_auto_hdr = 1
     }
 })

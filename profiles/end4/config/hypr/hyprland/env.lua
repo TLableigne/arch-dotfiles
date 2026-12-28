@@ -14,3 +14,8 @@ hl.env("XDG_MENU_PREFIX", "plasma-")
 
 -- Virtual environment
 hl.env("ILLOGICAL_IMPULSE_VIRTUAL_ENV", home_dir .. "/.local/state/quickshell/.venv")
+
+-- Native Wayland & HDR (Proton / Wine / DXVK via Mesa 26.3+)
+hl.env("PROTON_ENABLE_WAYLAND", "1")
+hl.env("PROTON_ENABLE_HDR", "1")
+hl.env("DXVK_HDR", "1")

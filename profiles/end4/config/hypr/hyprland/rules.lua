@@ -56,6 +56,12 @@ hl.window_rule({match = {class = "^(plasma-changeicons)$" }, move = {999999, 999
 -- stupid dolphin copy
 hl.window_rule({match = {title = "^(Copying — Dolphin)$" }, move = {40, 80}})
 
+-- Assignation automatique aux workspaces 2, 3, 4 et 5 sans voler le focus
+hl.window_rule({match = {class = "^([Ss]potify)$" },    workspace = "2 silent"})
+hl.window_rule({match = {class = "^([Dd]iscord)$" },    workspace = "3 silent"})
+hl.window_rule({match = {class = "^(firefox)$" },       workspace = "4 silent"})
+hl.window_rule({match = {class = "^([Ss]team)$" },      workspace = "5 silent"})
+
 -- Tiling
 hl.window_rule({match = {class = "^dev\\.warp\\.Warp$" }, tile = true})
 
@@ -76,11 +82,23 @@ hl.window_rule({match = {title = ".*is sharing (a window|your screen).*" }, move
 hl.window_rule({match = {title = ".*\\.exe" }, immediate = true})
 hl.window_rule({match = {title = ".*minecraft.*" }, immediate = true})
 hl.window_rule({match = {class = "^(steam_app).*" }, immediate = true})
+-- osu!lazer : plein écran + tearing (faible latence) pour confinement souris fiable
+hl.window_rule({match = {class = "^(osu!|osu|osu\\.Game)$" }, immediate = true})
+hl.window_rule({match = {class = "^(osu!|osu|osu\\.Game)$" }, fullscreen = true})
 
 -- No shadow for tiled windows
 hl.window_rule({match = {float = 0 }, no_shadow = true})
 
 -- ######## Workspace rules ########
+local MON_LEFT  = "desc:Samsung Electric Company LC27G7xT HNATC00176"
+local MON_RIGHT = "desc:Samsung Electric Company Odyssey G5 HK7X700216"
+
+hl.workspace_rule({ workspace = "1", monitor = MON_LEFT,  default = true, persistent = true })
+hl.workspace_rule({ workspace = "2", monitor = MON_RIGHT, default = true, persistent = true })
+hl.workspace_rule({ workspace = "3", monitor = MON_RIGHT, persistent = true })
+hl.workspace_rule({ workspace = "4", monitor = MON_RIGHT, persistent = true })
+hl.workspace_rule({ workspace = "5", monitor = MON_RIGHT, persistent = true })
+
 hl.workspace_rule({ workspace = "special:special", gaps_out = 30 })
 
 -- ######## Layer rules ########
@@ -96,6 +114,8 @@ hl.layer_rule({ match = { namespace = "hyprpicker" }, no_anim = true})
 hl.layer_rule({ match = { namespace = "noanim" }, no_anim = true})
 hl.layer_rule({ match = { namespace = "gtk-layer-shell" }, blur = true})
 hl.layer_rule({ match = { namespace = "gtk-layer-shell" }, ignore_alpha = 0})
+hl.layer_rule({ match = { namespace = "rofi" }, blur = true})
+hl.layer_rule({ match = { namespace = "rofi" }, ignore_alpha = 0.5})
 hl.layer_rule({ match = { namespace = "launcher" }, blur = true})
 hl.layer_rule({ match = { namespace = "launcher" }, ignore_alpha = 0.5})
 hl.layer_rule({ match = { namespace = "notifications" }, blur = true})
