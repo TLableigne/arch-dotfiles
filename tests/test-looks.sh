@@ -206,8 +206,10 @@ check_not "the looks' host rice is not listed twice" 'Material 3' "$fed"
 check_has "the look's description is shown"    'stacked digital' "$fed"
 
 echo "== picking rows =="
+STUB_PICK=0 "$HP" menu >/dev/null 2>&1
+check_eq "row 0 is the active look (prepended)" "sakura" "$("$HP" look current)"
 STUB_PICK=5 "$HP" menu >/dev/null 2>&1
-check_eq "row 5 is the sixth look" "sakura" "$("$HP" look current)"
+check_eq "row 5 selects badlands (active look is prepended at row 0)" "badlands" "$("$HP" look current)"
 STUB_PICK=10 "$HP" menu >/dev/null 2>&1
 check_eq "the last row is the Clean rice" "mine" "$("$HP" current)"
 # The divider is not a look. Picking it must redraw the menu, not crash or
@@ -334,6 +336,7 @@ printf 'not really a video, but the extension is what routes it\n' > "$T/aurora-
 out=$("$HP" look new "$T/aurora-loop.mp4" 2>&1); rc=$?
 if command -v ffmpeg >/dev/null 2>&1; then
   check_eq "a real ffmpeg handles it" "0" "$rc"
+  "$HP" look rm aurora-loop >/dev/null 2>&1 || true
 else
   check_eq "without ffmpeg it is refused, not half-added" "1" "$rc"
   check_has "naming what to install"  "ffmpeg" "$out"
@@ -358,11 +361,15 @@ check "the thumbnail is a real image" bash -c \
 check "the palette colour came from the frame, not the file" bash -c \
   'grep -qE "^LOOK_ACCENT=\"#[0-9a-f]{6}\"$" "$HYPRPROFILE_LOOKS/aurora-loop/look.conf"'
 check "it is marked as animated"     grep -q 'animated' "$HYPRPROFILE_LOOKS/aurora-loop/look.conf"
-check_has "mpvpaper being absent is a warning, not a refusal" "mpvpaper" "$out"
+if ! command -v mpvpaper >/dev/null 2>&1; then
+  check_has "mpvpaper being absent is a warning, not a refusal" "mpvpaper" "$out"
+fi
 check "the look was still created"   test -f "$HYPRPROFILE_LOOKS/aurora-loop/patch.json"
 check_has "the picker lists it" "Aurora Loop" "$("$HP" look list 2>&1)"
 out=$("$HP" doctor 2>&1)
-check_has "doctor notices the missing video player" "mpvpaper is not installed" "$out"
+if ! command -v mpvpaper >/dev/null 2>&1; then
+  check_has "doctor notices the missing video player" "mpvpaper is not installed" "$out"
+fi
 "$HP" look rm aurora-loop >/dev/null 2>&1
 rm -f "$STUB/ffmpeg"
 

@@ -124,11 +124,11 @@ ck "the bar has the style button" \
    grep -q "hyprprofile: live style switcher" "$XDG_CONFIG_HOME/quickshell/ii/modules/ii/bar/UtilButtons.qml"
 ck "matugen config appeared" test -f "$XDG_CONFIG_HOME/matugen/config.toml"
 ck "end4 keybind file has the switcher" \
-   grep -q 'Pick a look' "$XDG_CONFIG_HOME/hypr/custom/keybinds.lua"
+   grep -q 'Pick a look' "$XDG_CONFIG_HOME/hypr/hyprland/keybinds.lua"
 ck "the look-cycling keybind is there" \
-   grep -q 'look next' "$XDG_CONFIG_HOME/hypr/custom/keybinds.lua"
+   grep -q 'look next' "$XDG_CONFIG_HOME/hypr/hyprland/keybinds.lua"
 ck "and the picker blur rules" \
-   grep -q 'namespace = "rofi"' "$XDG_CONFIG_HOME/hypr/custom/keybinds.lua"
+   grep -q 'namespace = "rofi"' "$XDG_CONFIG_HOME/hypr/hyprland/rules.lua"
 ck "konsole data linked" test -L "$XDG_DATA_HOME/konsole"
 ck "quickshell state dir left unmanaged" test ! -L "$XDG_STATE_HOME/quickshell"
 ck_eq "state json names end4" "end4" \
@@ -183,32 +183,29 @@ echo "== a wallpaper goes through the rice's own backend =="
 ck_eq "the wallpaper was recorded" "tessellate" \
    "$("$HYPRPROFILE_BIN/hyprprofile" wallpaper current)"
 
-echo "== an older keybind block is replaced, not left frozen =="
-# The first install on this machine wrote an earlier version of the block.
-# A plain "already present" check would keep it forever, so the newer bindings
-# would never arrive.
-L="$HYPRPROFILE_ROOT/profiles/end4/config/hypr/custom/keybinds.lua"
-python3 - "$L" <<'EOF'
-import re, sys
-p = sys.argv[1]
-s = open(p).read()
-s = re.sub(r"-- ── hyprprofile ─.*?\n-- ─+\n", """-- ── hyprprofile ──────────────────────────────────────────────────────────
--- An older block, as an earlier install would have left it.
-local hyprprofile = os.getenv("HOME") .. "/.local/bin/hyprprofile"
-hl.bind("SUPER + Y", hl.dsp.exec_cmd(hyprprofile .. " menu"),
-        { description = "Pick desktop style" })
--- ─────────────────────────────────────────────────────────────────────────
-""", s, flags=re.S)
-open(p, "w").write(s)
-EOF
-ck "the fixture really has the old block" grep -q 'An older block' "$L"
-"$REPO/install.sh" >/dev/null 2>&1
-ck "the old block is gone" bash -c '! grep -q "An older block" "$L"'
-ck "the new bindings arrived" grep -q 'look next' "$L"
-ck "so did the layer rules" grep -q 'namespace = "rofi"' "$L"
-ck_eq "exactly one block" "1" "$(grep -c '^-- ── hyprprofile ─' "$L")"
+echo "== user configs and local scripts are installed =="
+ck "fish config deployed" test -f "$XDG_CONFIG_HOME/fish/config.fish"
+ck "fish XDG conf.d deployed" test -f "$XDG_CONFIG_HOME/fish/conf.d/10-xdg.fish"
+ck "git XDG config deployed" test -f "$XDG_CONFIG_HOME/git/config"
+ck "git work config deployed" test -f "$XDG_CONFIG_HOME/git/config-work"
+ck "git iut config deployed" test -f "$XDG_CONFIG_HOME/git/config-iut"
+ck "environment.d XDG config deployed" test -f "$XDG_CONFIG_HOME/environment.d/10-xdg.conf"
+ck "user-tmpfiles clean-home deployed" test -f "$XDG_CONFIG_HOME/user-tmpfiles.d/clean-home.conf"
+ck "vim config deployed" test -f "$XDG_CONFIG_HOME/vim/vimrc"
+ck "wget config deployed" test -f "$XDG_CONFIG_HOME/wget/wgetrc"
+ck "npm config deployed" test -f "$XDG_CONFIG_HOME/npm/npmrc"
+ck "openrgb systemd user service deployed" test -f "$XDG_CONFIG_HOME/systemd/user/openrgb.service"
+ck "wireplumber config deployed" test -f "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/51-disable-suspension.conf"
+ck "btop config deployed" test -f "$XDG_CONFIG_HOME/btop/btop.conf"
+ck "yay config deployed" test -f "$XDG_CONFIG_HOME/yay/config.json"
+ck "spotify flags deployed" test -f "$XDG_CONFIG_HOME/spotify-flags.conf"
+for s in bitwarden-sudo hypr-mpvpaper-guard hypr-wpe-sync rl-picker.sh gta6-picker.sh; do
+  ck "bin/$s installed executable" test -x "$HYPRPROFILE_BIN/$s"
+done
+ck "bin/picker-theme.sh installed" test -f "$HYPRPROFILE_BIN/picker-theme.sh"
 
 echo "== re-running install is safe =="
+L="$HYPRPROFILE_ROOT/profiles/end4/config/hypr/hyprland/keybinds.lua"
 "$REPO/install.sh" >/dev/null 2>&1
 ck_eq "second install exited 0" "0" "$?"
 ck_eq "keybind not duplicated" "1" "$(grep -c 'Pick a look' "$L")"

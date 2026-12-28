@@ -95,9 +95,13 @@ run install -m 0755 "$REPO/lib/hooklib.sh" "$ROOT/lib/hooklib.sh"
 run install -m 0755 "$REPO/lib/wallpaper.sh" "$ROOT/lib/wallpaper.sh"
 run install -m 0755 "$REPO/lib/looks.sh" "$ROOT/lib/looks.sh"
 run install -m 0755 "$REPO/lib/ingest.sh" "$ROOT/lib/ingest.sh"
-run install -m 0755 "$REPO/bin/hyprprofile" "$BIN_DIR/hyprprofile"
-run install -m 0755 "$REPO/bin/hyprprofile-waybar" "$BIN_DIR/hyprprofile-waybar"
-ok "installed hyprprofile into $BIN_DIR"
+for b in "$REPO"/bin/*; do
+  [[ -f $b ]] || continue
+  mode=0644
+  [[ -x $b ]] && mode=0755
+  run install -m "$mode" "$b" "$BIN_DIR/$(basename "$b")"
+done
+ok "installed local scripts into $BIN_DIR"
 
 # Picker themes. Overwritten on every install so a fix here reaches the
 # machine; nothing else writes to them.
@@ -145,6 +149,26 @@ case ":$PATH:" in
   *) warn "$BIN_DIR is not on your PATH - add it to ~/.bashrc or ~/.zshrc" ;;
 esac
 
+# ---------------------------------------------------------- user configs ----
+info "deploying user configurations (fish, git, xdg, services, apps)"
+if [[ -d $REPO/fish ]]; then
+  run mkdir -p "$CONFIG_HOME/fish"
+  run rsync -a --exclude 'fish_variables' --exclude '*.fish_history' \
+    "$REPO/fish/" "$CONFIG_HOME/fish/"
+  ok "fish config deployed to $CONFIG_HOME/fish"
+fi
+
+if [[ -d $REPO/git ]]; then
+  run mkdir -p "$CONFIG_HOME/git"
+  run rsync -a "$REPO/git/" "$CONFIG_HOME/git/"
+  ok "git config deployed to $CONFIG_HOME/git"
+fi
+
+if [[ -d $REPO/config ]]; then
+  run rsync -a "$REPO/config/" "$CONFIG_HOME/"
+  ok "xdg, systemd, wireplumber and app configs deployed to $CONFIG_HOME"
+fi
+
 # ------------------------------------------------------------- profiles ----
 # Copy the profile scaffolding (metadata, hooks, helper scripts). Config trees
 # are handled separately below because the end4 tree is refreshed wholesale while
@@ -174,63 +198,12 @@ stage_profile() {
 
 info "staging profile: end4"
 stage_profile end4
-run rsync -a --delete-during --exclude 'hypr/custom/***' \
-  "$REPO/profiles/end4/config/" "$ROOT/profiles/end4/config/"
-run rsync -a --ignore-existing \
-  "$REPO/profiles/end4/config/hypr/custom/" "$ROOT/profiles/end4/config/hypr/custom/"
+run rsync -a --delete-during "$REPO/profiles/end4/config/" "$ROOT/profiles/end4/config/"
 run rsync -a "$REPO/profiles/end4/data/" "$ROOT/profiles/end4/data/"
 if [[ -f $REPO/profiles/end4/UPSTREAM_REV ]]; then
   run install -m 0644 "$REPO/profiles/end4/UPSTREAM_REV" "$ROOT/profiles/end4/UPSTREAM_REV"
 fi
 ok "end4 config staged"
-
-# ------------------------------------------------------------- snippet ----
-# The keybind block is appended to each profile's Lua. It has to be *replaced*
-# rather than skipped when it is already there: an earlier install left an
-# older version behind, and a plain "already present" check would freeze it at
-# whatever shipped first. The block is delimited by its own banner comments.
-apply_snippet() { # apply_snippet <lua file> <what to call it>
-  local file=$1 what=$2
-  if (( DRY )); then
-    if [[ -f $file ]] && grep -q '^-- ── hyprprofile ─' "$file"; then
-      printf '%s  would%s refresh the style-switcher block in %s\n' "$C_DIM" "$C_RST" "$what"
-    else
-      printf '%s  would%s add the style-switcher block to %s\n' "$C_DIM" "$C_RST" "$what"
-    fi
-    return 0
-  fi
-
-  mkdir -p "$(dirname "$file")"
-  [[ -f $file ]] || : >"$file"
-
-  if grep -q '^-- ── hyprprofile ─' "$file"; then
-    # Drop the old block: from its banner to the closing rule.
-    awk '
-      /^-- ── hyprprofile ─/ { skip = 1; next }
-      skip && /^-- ─+$/      { skip = 0; next }
-      skip                   { next }
-      { print }
-    ' "$file" >"$file.tmp"
-    # Never trade a good file for a truncated one.
-    if [[ -s $file.tmp ]] && ! grep -q '^-- ── hyprprofile ─' "$file.tmp"; then
-      mv "$file.tmp" "$file"
-    else
-      rm -f "$file.tmp"
-      warn "could not remove the old block from $what - leaving it alone"
-      return 0
-    fi
-    cat "$REPO/snippets/keybind.lua" >>"$file"
-    ok "refreshed the style-switcher block in $what"
-  else
-    cat "$REPO/snippets/keybind.lua" >>"$file"
-    ok "added the style-switcher block to $what"
-  fi
-}
-
-# The Material 3 rice keeps user additions in hypr/custom/, which upstream
-# updates do not touch - but a fresh clone starts empty, so re-add if needed.
-END4_KEYS="$ROOT/profiles/end4/config/hypr/custom/keybinds.lua"
-apply_snippet "$END4_KEYS" "end4/hypr/custom/keybinds.lua"
 
 # -------------------------------------------------------------- activate ----
 if (( ACTIVATE )) && ! (( DRY )); then
