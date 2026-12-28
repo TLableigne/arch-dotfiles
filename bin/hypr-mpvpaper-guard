@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+"""Event-driven per-monitor mpvpaper guard for Hyprland.
+
+Keeps mpvpaper running on visible desktop monitors (including with floating or
+tiled windows) and fully stops mpvpaper on monitors covered by a fullscreen or
+borderless full-monitor window. In "all" mode, any fullscreen/borderless
+window stops mpvpaper on every monitor.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+DEFAULT_VIDEO_OPTS = (
+    "no-audio loop --hwdec=no scale=bilinear interpolation=no "
+    "video-sync=display-resample panscan=1.0 video-scale-x=1.0 "
+    "video-scale-y=1.0 video-align-x=0.5 video-align-y=0.5 load-scripts=no"
+)
+DEFAULT_WPE_ASSETS_DIR = (
+    "/mnt/games/SteamLibrary/steamapps/common/wallpaper_engine/assets"
+)
+DEFAULT_WPE_FPS = "30"
+
+RELEVANT_EVENT_PREFIXES = (
+    "fullscreen>>",
+    "workspace>>",
+    "workspacev2>>",
+    "focusedmon>>",
+    "focusedmonv2>>",
+    "openwindow>>",
+    "closewindow>>",
+    "movewindow>>",
+    "movewindowv2>>",
+    "changefloatingmode>>",
+    "monitoradded>>",
+    "monitorremoved>>",
+    "activespecial>>",
+)
+
+HYPRPROFILE_ROOT = os.environ.get("HYPRPROFILE_ROOT") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "hypr-profiles",
+)
+STATE_DIR = Path(HYPRPROFILE_ROOT) / "state"
+MODE_FILE = STATE_DIR / "video-stop-mode"
+BACKEND_FILE = STATE_DIR / "wallpaper-backend"
+VIDEO_FILE = STATE_DIR / "video-wallpaper"
+OPTS_FILE = STATE_DIR / "video-mpv-opts"
+WPE_ASSETS_FILE = STATE_DIR / "wpe-assets-dir"
+WPE_FPS_FILE = STATE_DIR / "wpe-fps"
+PID_FILE = STATE_DIR / "mpvpaper-guard.pid"
+LOCK_FILE = STATE_DIR / "mpvpaper-guard.lock"
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def read_mode() -> str:
+    return "all" if read_text(MODE_FILE) == "all" else "one"
+
+
+def read_video_opts() -> str:
+    opts = read_text(OPTS_FILE)
+    return opts if opts else DEFAULT_VIDEO_OPTS
+
+
+def resolve_backend_target(backend: str, raw_target: str) -> Tuple[str, str]:
+    target = (raw_target or "").strip()
+    if not target:
+        return ("", "")
+
+    resolved_backend = "wpe" if (backend or "").strip() == "wpe" else "mpvpaper"
+    if target.endswith(".wpe") and os.path.isfile(target):
+        try:
+            meta = json.loads(Path(target).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ("", "")
+        if not isinstance(meta, dict):
+            return ("", "")
+        target = str(meta.get("dir") or "").strip()
+        resolved_backend = "wpe"
+
+    if resolved_backend == "wpe":
+        if target and (os.path.isdir(target) or target.isdigit()):
+            return ("wpe", target)
+        return ("", "")
+
+    if target and os.path.isfile(target):
+        return ("mpvpaper", target)
+    return ("", "")
+
+
+def build_backend_cmd(
+    backend: str,
+    monitor: str,
+    target: str,
+    video_opts: str,
+    wpe_assets: str,
+    wpe_fps: str,
+) -> List[str]:
+    if backend == "wpe":
+        cmd = [
+            "linux-wallpaperengine",
+            "--screen-root",
+            monitor,
+            "--bg",
+            target,
+            "--scaling",
+            "fill",
+            "--layer",
+            "background",
+            "--fps",
+            str(wpe_fps or DEFAULT_WPE_FPS),
+            "--silent",
+            "--no-audio-processing",
+            "--no-fullscreen-pause",
+        ]
+        if wpe_assets and os.path.isdir(wpe_assets):
+            cmd += ["--assets-dir", wpe_assets]
+        return cmd
+    return ["mpvpaper", "-o", video_opts, monitor, target]
+
+
+def runtime_dir() -> str:
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def discover_hyprland_signature(rt_dir: str) -> Optional[str]:
+    env_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if env_sig:
+        sock_path = Path(rt_dir) / "hypr" / env_sig / ".socket2.sock"
+        if sock_path.is_socket():
+            return env_sig
+
+    hypr_dir = Path(rt_dir) / "hypr"
+    if not hypr_dir.is_dir():
+        return None
+
+    candidates: List[Tuple[float, str]] = []
+    try:
+        for entry in hypr_dir.iterdir():
+            sock_path = entry / ".socket2.sock"
+            if sock_path.is_socket():
+                try:
+                    candidates.append((sock_path.stat().st_mtime, entry.name))
+                except OSError:
+                    continue
+    except OSError:
+        return None
+
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def discover_wayland_display(rt_dir: str) -> Optional[str]:
+    env_wl = os.environ.get("WAYLAND_DISPLAY")
+    if env_wl:
+        cand = Path(rt_dir) / env_wl
+        if cand.is_socket():
+            return env_wl
+
+    try:
+        entries = sorted(Path(rt_dir).glob("wayland-*"))
+    except OSError:
+        return None
+
+    for entry in entries:
+        if entry.name.endswith(".lock"):
+            continue
+        if entry.is_socket():
+            return entry.name
+    return None
+
+
+def build_child_env(rt_dir: str, hypr_sig: Optional[str], wl_display: Optional[str]) -> Dict[str, str]:
+    env = os.environ.copy()
+    env["XDG_RUNTIME_DIR"] = rt_dir
+    if hypr_sig:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = hypr_sig
+    if wl_display:
+        env["WAYLAND_DISPLAY"] = wl_display
+    return env
+
+
+def read_guard_pid() -> Optional[int]:
+    raw = read_text(PID_FILE)
+    if not raw.isdigit():
+        return None
+    pid = int(raw)
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    if "hypr-mpvpaper-guard" not in cmdline:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    return pid
+
+
+def signal_reload() -> bool:
+    pid = read_guard_pid()
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, signal.SIGUSR1)
+        return True
+    except OSError:
+        return False
+
+
+def detect_fullscreen_monitors(monitors: List[dict], clients: List[dict]) -> Set[str]:
+    mon_info: Dict[str, Tuple[int, float, float, float, float]] = {}
+    ws_to_mons: Dict[int, List[str]] = {}
+
+    for m in monitors:
+        if m.get("disabled"):
+            continue
+        name = m.get("name")
+        active_ws = (m.get("activeWorkspace") or {}).get("id")
+        if not name or active_ws is None:
+            continue
+        scale = float(m.get("scale") or 1.0)
+        if scale <= 0:
+            scale = 1.0
+        transform = int(m.get("transform") or 0)
+        w = float(m.get("width") or 0.0)
+        h = float(m.get("height") or 0.0)
+        if transform in (1, 3, 5, 7):
+            w, h = h, w
+        lw, lh = w / scale, h / scale
+        mx = float(m.get("x") or 0.0)
+        my = float(m.get("y") or 0.0)
+        mon_info[name] = (int(active_ws), mx, my, lw, lh)
+        ws_to_mons.setdefault(int(active_ws), []).append(name)
+
+    covered: Set[str] = set()
+    for c in clients:
+        if not c.get("mapped", True) or c.get("hidden", False):
+            continue
+        ws_id = (c.get("workspace") or {}).get("id")
+        if ws_id is None:
+            continue
+        matching_mons = ws_to_mons.get(int(ws_id))
+        if not matching_mons:
+            continue
+
+        raw_fs = c.get("fullscreen", 0)
+        if isinstance(raw_fs, bool):
+            is_real_fs = raw_fs
+        else:
+            is_real_fs = (int(raw_fs or 0) & 2) != 0
+
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        cx, cy = float(at[0]), float(at[1])
+        cw, ch = float(sz[0]), float(sz[1])
+
+        for name in matching_mons:
+            _, mx, my, lw, lh = mon_info[name]
+            is_borderless_full = (
+                lw > 0
+                and lh > 0
+                and abs(cx - mx) <= 2.0
+                and abs(cy - my) <= 2.0
+                and cw >= lw - 2.0
+                and ch >= lh - 2.0
+            )
+            if is_real_fs or is_borderless_full:
+                covered.add(name)
+
+    return covered
+
+
+def compute_desired_monitors(
+    monitor_names: Iterable[str], fs_monitors: Set[str], mode: str
+) -> Set[str]:
+    names = set(monitor_names)
+    if mode == "all":
+        return set() if fs_monitors else names
+    return names - set(fs_monitors)
+
+
+def query_hyprctl_json(subcmd: str, env: Dict[str, str]) -> Optional[List[dict]]:
+    try:
+        res = subprocess.run(
+            ["hyprctl", subcmd, "-j"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, list) else None
+
+
+def stop_procs(items: List[subprocess.Popen]) -> None:
+    alive: List[subprocess.Popen] = []
+    for proc in items:
+        if proc.poll() is not None:
+            continue
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            alive.append(proc)
+        except OSError:
+            try:
+                proc.terminate()
+                alive.append(proc)
+            except OSError:
+                pass
+
+    if not alive:
+        return
+
+    deadline = time.monotonic() + 0.35
+    while alive and time.monotonic() < deadline:
+        still: List[subprocess.Popen] = []
+        for proc in alive:
+            if proc.poll() is None:
+                still.append(proc)
+        alive = still
+        if alive:
+            time.sleep(0.02)
+
+    for proc in alive:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def run_status() -> int:
+    pid = read_guard_pid()
+    mode = read_mode()
+    backend, resolved_target = resolve_backend_target(
+        read_text(BACKEND_FILE) or "mpvpaper", read_text(VIDEO_FILE)
+    )
+    rt_dir = runtime_dir()
+    hypr_sig = discover_hyprland_signature(rt_dir)
+    wl_display = discover_wayland_display(rt_dir)
+    env = build_child_env(rt_dir, hypr_sig, wl_display)
+
+    fs_monitors: List[str] = []
+    if hypr_sig:
+        monitors = query_hyprctl_json("monitors", env)
+        clients = query_hyprctl_json("clients", env)
+        if monitors is not None and clients is not None:
+            fs_monitors = sorted(detect_fullscreen_monitors(monitors, clients))
+
+    status = {
+        "running": pid is not None,
+        "pid": pid,
+        "backend": backend or (read_text(BACKEND_FILE) or "mpvpaper"),
+        "mode": mode,
+        "video": resolved_target or read_text(VIDEO_FILE),
+        "fullscreen_monitors": fs_monitors,
+    }
+    print(json.dumps(status, ensure_ascii=False))
+    return 0
+
+
+def run_self_test() -> int:
+    monitors = [
+        {
+            "name": "DP-1",
+            "disabled": False,
+            "activeWorkspace": {"id": 1},
+            "x": 0,
+            "y": 0,
+            "width": 2560,
+            "height": 1440,
+            "scale": 1.0,
+            "transform": 0,
+        },
+        {
+            "name": "DP-2",
+            "disabled": False,
+            "activeWorkspace": {"id": 2},
+            "x": 2560,
+            "y": 0,
+            "width": 2560,
+            "height": 1440,
+            "scale": 1.0,
+            "transform": 0,
+        },
+    ]
+
+    # 1. Floating & normal windows: no monitor covered
+    c_float = [
+        {"mapped": True, "hidden": False, "workspace": {"id": 1}, "fullscreen": 0, "at": [100, 100], "size": [1200, 800]},
+    ]
+    assert detect_fullscreen_monitors(monitors, c_float) == set()
+    assert compute_desired_monitors(["DP-1", "DP-2"], set(), "one") == {"DP-1", "DP-2"}
+    assert compute_desired_monitors(["DP-1", "DP-2"], set(), "all") == {"DP-1", "DP-2"}
+
+    # 2. Maximized with bar (fullscreen=1, smaller height): no monitor covered
+    c_max = [
+        {"mapped": True, "hidden": False, "workspace": {"id": 1}, "fullscreen": 1, "at": [0, 40], "size": [2560, 1400]},
+    ]
+    assert detect_fullscreen_monitors(monitors, c_max) == set()
+
+    # 3. True fullscreen (fullscreen=2) on DP-1
+    c_fs = [
+        {"mapped": True, "hidden": False, "workspace": {"id": 1}, "fullscreen": 2, "at": [0, 0], "size": [2560, 1440]},
+    ]
+    fs = detect_fullscreen_monitors(monitors, c_fs)
+    assert fs == {"DP-1"}, fs
+    assert compute_desired_monitors(["DP-1", "DP-2"], fs, "one") == {"DP-2"}
+    assert compute_desired_monitors(["DP-1", "DP-2"], fs, "all") == set()
+
+    # 4. Fullscreen mode 3 (maximized+fullscreen) on DP-2
+    c_fs3 = [
+        {"mapped": True, "hidden": False, "workspace": {"id": 2}, "fullscreen": 3, "at": [2560, 0], "size": [2560, 1440]},
+    ]
+    fs = detect_fullscreen_monitors(monitors, c_fs3)
+    assert fs == {"DP-2"}, fs
+    assert compute_desired_monitors(["DP-1", "DP-2"], fs, "one") == {"DP-1"}
+    assert compute_desired_monitors(["DP-1", "DP-2"], fs, "all") == set()
+
+    # 5. Borderless full-monitor game (fullscreen=0, full geometry) on DP-1
+    c_borderless = [
+        {"mapped": True, "hidden": False, "workspace": {"id": 1}, "fullscreen": 0, "at": [1, 0], "size": [2559, 1440]},
+    ]
+    fs = detect_fullscreen_monitors(monitors, c_borderless)
+    assert fs == {"DP-1"}, fs
+
+    # 6. Fullscreen window on inactive workspace: no monitor covered
+    c_other_ws = [
+        {"mapped": True, "hidden": False, "workspace": {"id": 3}, "fullscreen": 2, "at": [0, 0], "size": [2560, 1440]},
+    ]
+    assert detect_fullscreen_monitors(monitors, c_other_ws) == set()
+
+    # 7. Unmapped or hidden fullscreen window: no monitor covered
+    c_hidden = [
+        {"mapped": False, "hidden": False, "workspace": {"id": 1}, "fullscreen": 2, "at": [0, 0], "size": [2560, 1440]},
+        {"mapped": True, "hidden": True, "workspace": {"id": 2}, "fullscreen": 2, "at": [2560, 0], "size": [2560, 1440]},
+    ]
+    assert detect_fullscreen_monitors(monitors, c_hidden) == set()
+
+    # 8. Rotated & scaled monitor borderless detection
+    rot_monitors = [
+        {
+            "name": "DP-3",
+            "disabled": False,
+            "activeWorkspace": {"id": 4},
+            "x": 0,
+            "y": 0,
+            "width": 2560,
+            "height": 1440,
+            "scale": 1.25,
+            "transform": 1,
+        }
+    ]
+    # Logical rotated size: 1440/1.25 = 1152, 2560/1.25 = 2048
+    c_rot = [
+        {"mapped": True, "hidden": False, "workspace": {"id": 4}, "fullscreen": 0, "at": [0, 0], "size": [1152, 2048]},
+    ]
+    assert detect_fullscreen_monitors(rot_monitors, c_rot) == {"DP-3"}
+
+    # 9. Disabled monitor ignored
+    dis_monitors = [dict(monitors[0], disabled=True), monitors[1]]
+    assert detect_fullscreen_monitors(dis_monitors, c_fs) == set()
+
+    # 10. Backend target resolution & command construction (mpvpaper + wpe)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        vid = tmp_path / "loop.mp4"
+        vid.write_bytes(b"x")
+        scene_dir = tmp_path / "scene_3535155057"
+        scene_dir.mkdir()
+        assets_dir = tmp_path / "assets"
+        assets_dir.mkdir()
+        wpe_file = tmp_path / "test.wpe"
+        wpe_file.write_text(
+            json.dumps({"workshop_id": "3535155057", "dir": str(scene_dir), "type": "scene"}),
+            encoding="utf-8",
+        )
+
+        assert resolve_backend_target("mpvpaper", str(vid)) == ("mpvpaper", str(vid))
+        assert resolve_backend_target("mpvpaper", str(wpe_file)) == ("wpe", str(scene_dir))
+        assert resolve_backend_target("wpe", str(scene_dir)) == ("wpe", str(scene_dir))
+        assert resolve_backend_target("wpe", "3535155057") == ("wpe", "3535155057")
+        assert resolve_backend_target("wpe", str(tmp_path / "missing")) == ("", "")
+        assert resolve_backend_target("mpvpaper", str(tmp_path / "missing.mp4")) == ("", "")
+
+        mpv_cmd = build_backend_cmd("mpvpaper", "DP-2", str(vid), DEFAULT_VIDEO_OPTS, "", "30")
+        assert mpv_cmd == ["mpvpaper", "-o", DEFAULT_VIDEO_OPTS, "DP-2", str(vid)]
+        assert "--hwdec=no" in mpv_cmd[2]
+
+        wpe_cmd = build_backend_cmd("wpe", "DP-2", str(scene_dir), DEFAULT_VIDEO_OPTS, str(assets_dir), "30")
+        assert wpe_cmd[0] == "linux-wallpaperengine"
+        assert "--layer" in wpe_cmd and wpe_cmd[wpe_cmd.index("--layer") + 1] == "background"
+        assert "--no-fullscreen-pause" in wpe_cmd
+        assert "--silent" in wpe_cmd
+        assert "--no-audio-processing" in wpe_cmd
+        assert "--assets-dir" in wpe_cmd and wpe_cmd[wpe_cmd.index("--assets-dir") + 1] == str(assets_dir)
+
+    print("self-test passed (10/10)")
+    return 0
+
+
+def run_daemon() -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o644)
+    os.set_inheritable(lock_fd, False)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(lock_fd)
+        signal_reload()
+        return 0
+
+    PID_FILE.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    rt_dir = runtime_dir()
+    hypr_sig: Optional[str] = None
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        hypr_sig = discover_hyprland_signature(rt_dir)
+        if hypr_sig:
+            break
+        time.sleep(0.25)
+
+    wl_display: Optional[str] = None
+    wl_deadline = time.monotonic() + 10.0
+    while time.monotonic() < wl_deadline:
+        wl_display = discover_wayland_display(rt_dir)
+        if wl_display:
+            break
+        time.sleep(0.2)
+
+    if not hypr_sig:
+        PID_FILE.unlink(missing_ok=True)
+        os.close(lock_fd)
+        return 1
+
+    # Clean up any orphan mpvpaper or linux-wallpaperengine started before the guard took over.
+    subprocess.run(["pkill", "-x", "mpvpaper"], check=False)
+    subprocess.run(["pkill", "-x", "linux-wallpaperengine"], check=False)
+    time.sleep(0.1)
+
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    os.set_inheritable(wake_r, False)
+    os.set_inheritable(wake_w, False)
+
+    reload_requested = False
+    stop_requested = False
+
+    def _wake() -> None:
+        try:
+            os.write(wake_w, b"\x01")
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+
+    def _on_reload(_signum: int, _frame) -> None:
+        nonlocal reload_requested
+        reload_requested = True
+        _wake()
+
+    def _on_stop(_signum: int, _frame) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        _wake()
+
+    signal.signal(signal.SIGUSR1, _on_reload)
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
+    procs: Dict[str, Tuple[subprocess.Popen, str, str, str]] = {}
+
+    def _drain_wake() -> None:
+        while True:
+            try:
+                chunk = os.read(wake_r, 4096)
+                if not chunk:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def reconcile() -> None:
+        nonlocal wl_display
+        if not wl_display or not (Path(rt_dir) / wl_display).is_socket():
+            wl_display = discover_wayland_display(rt_dir)
+
+        raw_backend = read_text(BACKEND_FILE) or "mpvpaper"
+        raw_target = read_text(VIDEO_FILE)
+        video_opts = read_video_opts()
+        wpe_assets = read_text(WPE_ASSETS_FILE) or DEFAULT_WPE_ASSETS_DIR
+        wpe_fps = read_text(WPE_FPS_FILE) or DEFAULT_WPE_FPS
+        mode = read_mode()
+
+        backend, target = resolve_backend_target(raw_backend, raw_target)
+        if not backend or not target:
+            to_stop = [entry[0] for entry in procs.values()]
+            procs.clear()
+            stop_procs(to_stop)
+            return
+
+        opts_sig = f"{wpe_fps}|{wpe_assets}" if backend == "wpe" else video_opts
+
+        env = build_child_env(rt_dir, hypr_sig, wl_display)
+        monitors = query_hyprctl_json("monitors", env)
+        clients = query_hyprctl_json("clients", env)
+        if monitors is None or clients is None:
+            return
+
+        monitor_names = [
+            m["name"] for m in monitors if not m.get("disabled") and m.get("name")
+        ]
+        fs_monitors = detect_fullscreen_monitors(monitors, clients)
+        want_monitors = compute_desired_monitors(monitor_names, fs_monitors, mode)
+
+        to_stop: List[subprocess.Popen] = []
+        for mon in list(procs.keys()):
+            proc, cur_backend, cur_target, cur_opts_sig = procs[mon]
+            dead = proc.poll() is not None
+            if (
+                dead
+                or mon not in want_monitors
+                or cur_backend != backend
+                or cur_target != target
+                or cur_opts_sig != opts_sig
+            ):
+                procs.pop(mon, None)
+                if not dead:
+                    to_stop.append(proc)
+        if to_stop:
+            stop_procs(to_stop)
+
+        if not wl_display:
+            return
+
+        for mon in sorted(want_monitors):
+            if mon in procs:
+                continue
+            cmd = build_backend_cmd(backend, mon, target, video_opts, wpe_assets, wpe_fps)
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    start_new_session=True,
+                    env=env,
+                )
+                procs[mon] = (proc, backend, target, opts_sig)
+            except OSError:
+                continue
+
+    reconcile()
+
+    disconnected_since: Optional[float] = None
+    sock: Optional[socket.socket] = None
+    buf = ""
+
+    try:
+        while not stop_requested:
+            if sock is None:
+                cand_sig = discover_hyprland_signature(rt_dir)
+                if cand_sig:
+                    hypr_sig = cand_sig
+                    sock_path = Path(rt_dir) / "hypr" / hypr_sig / ".socket2.sock"
+                    try:
+                        new_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        new_sock.settimeout(2.0)
+                        new_sock.connect(str(sock_path))
+                        new_sock.setblocking(False)
+                        sock = new_sock
+                        buf = ""
+                        disconnected_since = None
+                        reconcile()
+                    except OSError:
+                        sock = None
+
+                if sock is None:
+                    if disconnected_since is None:
+                        disconnected_since = time.monotonic()
+                    elif time.monotonic() - disconnected_since > 10.0:
+                        break
+                    readable, _, _ = select.select([wake_r], [], [], 0.5)
+                    if wake_r in readable:
+                        _drain_wake()
+                        if stop_requested:
+                            break
+                        if reload_requested:
+                            reload_requested = False
+                            reconcile()
+                    continue
+
+            readable, _, _ = select.select([sock, wake_r], [], [], 5.0)
+
+            if wake_r in readable:
+                _drain_wake()
+                if stop_requested:
+                    break
+                if reload_requested:
+                    reload_requested = False
+                    reconcile()
+
+            if sock in readable:
+                needs_reconcile = False
+                try:
+                    data = sock.recv(65536)
+                except BlockingIOError:
+                    data = b""
+                except OSError:
+                    data = b""
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    sock = None
+                    disconnected_since = time.monotonic()
+                    continue
+
+                if not data:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    sock = None
+                    disconnected_since = time.monotonic()
+                    time.sleep(0.5)
+                    continue
+
+                buf += data.decode("utf-8", errors="ignore")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if line.startswith(RELEVANT_EVENT_PREFIXES):
+                        needs_reconcile = True
+
+                if needs_reconcile:
+                    # Coalesce rapid Hyprland event bursts briefly before reconciling.
+                    burst_end = time.monotonic() + 0.06
+                    while not stop_requested:
+                        rem = burst_end - time.monotonic()
+                        if rem <= 0:
+                            break
+                        r2, _, _ = select.select([sock, wake_r], [], [], rem)
+                        if not r2:
+                            break
+                        if wake_r in r2:
+                            _drain_wake()
+                            if stop_requested:
+                                break
+                            reload_requested = False
+                        if sock in r2:
+                            try:
+                                extra = sock.recv(65536)
+                            except (BlockingIOError, OSError):
+                                break
+                            if not extra:
+                                try:
+                                    sock.close()
+                                except OSError:
+                                    pass
+                                sock = None
+                                disconnected_since = time.monotonic()
+                                break
+                            buf += extra.decode("utf-8", errors="ignore")
+                            while "\n" in buf:
+                                _, buf = buf.split("\n", 1)
+                    if not stop_requested:
+                        reconcile()
+            elif not readable:
+                reconcile()
+    finally:
+        to_stop = [entry[0] for entry in procs.values()]
+        procs.clear()
+        stop_procs(to_stop)
+        try:
+            if read_text(PID_FILE) == str(os.getpid()):
+                PID_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for fd in (wake_r, wake_w, lock_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Per-monitor mpvpaper fullscreen guard")
+    parser.add_argument("--reload", action="store_true", help="Signal running guard to reconcile immediately")
+    parser.add_argument("--status", action="store_true", help="Print JSON status")
+    parser.add_argument("--self-test", action="store_true", help="Run internal pure-function tests")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    if args.status:
+        return run_status()
+    if args.reload:
+        return 0 if signal_reload() else 1
+    return run_daemon()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

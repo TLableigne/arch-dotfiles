@@ -19,7 +19,7 @@ WALLPAPER_STATE="$STATE_DIR/wallpaper"
 
 wp_is_image() {
   case ${1,,} in
-    *.jpg|*.jpeg|*.png|*.webp|*.bmp|*.gif|*.mp4|*.webm|*.mkv|*.mov) return 0 ;;
+    *.jpg|*.jpeg|*.png|*.webp|*.bmp|*.gif|*.mp4|*.webm|*.mkv|*.mov|*.wpe) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -46,7 +46,7 @@ wp_thumb_of() {
 
 wp_path_of() {
   local id=$1 f
-  for f in "$WALLPAPER_DIR/$id".{jpg,jpeg,png,webp,bmp,gif,mp4,webm,mkv,mov}; do
+  for f in "$WALLPAPER_DIR/$id".{jpg,jpeg,png,webp,bmp,gif,mp4,webm,mkv,mov,wpe}; do
     [[ -f $f ]] && { printf '%s\n' "$f"; return 0; }
   done
   # Also accept a full path, so `hyprprofile wallpaper ~/pic.png` works.

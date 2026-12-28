@@ -22,7 +22,7 @@ case ${HYPRPROFILE_MODE:-} in
 esac
 case ${HYPRPROFILE_SCHEME:-} in
   scheme-content|scheme-expressive|scheme-fidelity|scheme-fruit-salad|\
-  scheme-monochrome|scheme-neutral|scheme-rainbow|scheme-tonal-spot|auto)
+  scheme-monochrome|scheme-neutral|scheme-rainbow|scheme-tonal-spot|scheme-vibrant|auto)
     args+=(--type "$HYPRPROFILE_SCHEME") ;;
   "") ;;
   *) echo "set-wallpaper: ignoring unknown scheme '$HYPRPROFILE_SCHEME'" >&2 ;;

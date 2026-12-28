@@ -1,0 +1,140 @@
+/*
+ * hyprprofile picker - extended rectangular grid (rofi)
+ *
+ * Translucent glassmorphism grid with large wallpaper thumbnails (4 columns
+ * x 3 rows on >= 1920px monitors, 3 columns on narrower monitors).
+ * Dynamic border & selection accent injected at run time via -theme-str.
+ */
+
+configuration {
+    show-icons:      true;
+    dpi:             0;
+    hover-select:    true;
+    me-select-entry: "MousePrimary";
+    me-accept-entry: "!MousePrimary";
+}
+
+* {
+    accent:           #8ab4f8;
+    bg:               rgba(16, 16, 22, 72%);
+    bg-alt:           rgba(255, 255, 255, 7%);
+    card-bg:          rgba(255, 255, 255, 4%);
+    fg:               #e8e8f0;
+    fg-dim:           rgba(232, 232, 240, 62%);
+    sel:              rgba(255, 255, 255, 13%);
+
+    background-color: transparent;
+    text-color:       @fg;
+    font:             "Rubik, Noto Sans CJK JP 11";
+}
+
+window {
+    transparency:     "real";
+    background-color: @bg;
+    border:           2px;
+    border-radius:    24px;
+    border-color:     @accent;
+    width:            82%;
+    padding:          18px;
+    location:         center;
+    anchor:           center;
+    children:         [ mainbox ];
+}
+
+mainbox {
+    spacing:          14px;
+    children:         [ inputbar, listview ];
+}
+
+inputbar {
+    background-color: @bg-alt;
+    border-radius:    16px;
+    padding:          11px 16px;
+    spacing:          12px;
+    children:         [ prompt, entry ];
+}
+
+prompt {
+    text-color:       @accent;
+    vertical-align:   0.5;
+    font:             "Rubik, Noto Sans CJK JP Bold 12";
+}
+
+entry {
+    placeholder:       "[Tab] 1/2 écrans · [Ctrl+E] compact";
+    placeholder-color: @fg-dim;
+    vertical-align:    0.5;
+    cursor:            text;
+}
+
+listview {
+    columns:          4;
+    lines:            3;
+    flow:             horizontal;
+    fixed-height:     true;
+    fixed-columns:    true;
+    scrollbar:        true;
+    spacing:          12px;
+    cycle:            true;
+    dynamic:          false;
+}
+
+scrollbar {
+    width:            4px;
+    border:           0;
+    handle-width:     4px;
+    handle-color:     @accent;
+    padding:          0 0 0 8px;
+    border-radius:    4px;
+}
+
+element {
+    orientation:      vertical;
+    background-color: @card-bg;
+    padding:          10px 10px 12px 10px;
+    spacing:          8px;
+    border:           2px;
+    border-color:     transparent;
+    border-radius:    16px;
+    cursor:           pointer;
+    children:         [ element-icon, element-text ];
+}
+
+element normal.normal,
+element alternate.normal {
+    background-color: @card-bg;
+    text-color:       @fg;
+}
+
+element selected.normal {
+    background-color: @sel;
+    text-color:       @fg;
+    border:           2px;
+    border-color:     @accent;
+    border-radius:    16px;
+}
+
+element-icon {
+    size:             13em;
+    border-radius:    12px;
+    horizontal-align: 0.5;
+    vertical-align:   0.5;
+    background-color: transparent;
+}
+
+element-text {
+    horizontal-align: 0.5;
+    vertical-align:   0.5;
+    highlight:        bold;
+    background-color: transparent;
+}
+
+message {
+    padding:          8px 12px;
+    border-radius:    14px;
+    background-color: @bg-alt;
+}
+
+textbox {
+    text-color:       @fg-dim;
+}

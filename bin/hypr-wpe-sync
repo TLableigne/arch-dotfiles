@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""Sync Steam Wallpaper Engine Workshop items into hyprprofile looks."""
+
+import argparse
+import colorsys
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from typing import Dict, List, Optional, Set, Tuple
+
+VENV_PYTHON = os.path.expanduser("~/.local/state/quickshell/.venv/bin/python")
+if os.environ.get("HYPR_WPE_SYNC_REEXEC") != "1":
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError:
+        if os.path.isfile(VENV_PYTHON) and os.access(VENV_PYTHON, os.X_OK):
+            os.environ["HYPR_WPE_SYNC_REEXEC"] = "1"
+            os.execv(VENV_PYTHON, [VENV_PYTHON, __file__, *sys.argv[1:]])
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
+
+DEFAULT_WORKSHOP_DIR = "/mnt/games/SteamLibrary/steamapps/workshop/content/431960"
+DEFAULT_CLOCK_LOOK = "the-end-of-summer"
+VIDEO_EXTS = {".mp4", ".webm", ".mkv", ".mov"}
+PREVIEW_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+
+STOCK_COOKIE_PATCH = {
+    "background": {
+        "widgets": {
+            "clock": {
+                "enable": True,
+                "style": "cookie",
+                "styleLocked": "cookie",
+                "showOnlyWhenLocked": False,
+                "placementStrategy": "leastBusy",
+                "x": 100,
+                "y": 100,
+                "cookie": {
+                    "aiStyling": False,
+                    "sides": 14,
+                    "dialNumberStyle": "full",
+                    "hourHandStyle": "fill",
+                    "minuteHandStyle": "medium",
+                    "secondHandStyle": "dot",
+                    "dateStyle": "bubble",
+                    "timeIndicators": True,
+                    "hourMarks": False,
+                    "dateInClock": True,
+                    "constantlyRotate": False,
+                    "useSineCookie": False,
+                },
+                "digital": {
+                    "adaptiveAlignment": True,
+                    "showDate": True,
+                    "animateChange": True,
+                    "vertical": False,
+                    "font": {
+                        "family": "Google Sans Flex",
+                        "weight": 350,
+                        "width": 100,
+                        "size": 90,
+                        "roundness": 0,
+                    },
+                },
+            }
+        }
+    }
+}
+
+
+def resolve_paths() -> Dict[str, Path]:
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"))
+    root = Path(os.environ.get("HYPRPROFILE_ROOT") or (xdg_config / "hypr-profiles"))
+    wall_dir = Path(os.environ.get("HYPRPROFILE_WALLPAPERS") or (root / "wallpapers"))
+    looks_dir = Path(os.environ.get("HYPRPROFILE_LOOKS") or (root / "looks"))
+    return {
+        "root": root,
+        "wall_dir": wall_dir,
+        "thumbs_dir": wall_dir / "thumbs",
+        "index_file": wall_dir / "index.conf",
+        "looks_dir": looks_dir,
+        "order_file": looks_dir / "order.conf",
+        "clock_template": looks_dir / DEFAULT_CLOCK_LOOK / "patch.json",
+    }
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def sh_dq(val: str) -> str:
+    return (
+        val.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+
+
+def compute_accent_pil(image_path: Path) -> str:
+    if Image is None:
+        return "#8ab4f8"
+    try:
+        with Image.open(image_path) as raw:
+            try:
+                raw.seek(0)
+            except EOFError:
+                pass
+            im = raw.convert("RGB").resize((160, 90), Image.LANCZOS)
+        q = im.quantize(colors=16, method=Image.MEDIANCUT).convert("RGB")
+        counts: Dict[Tuple[int, int, int], int] = {}
+        for px in q.getdata():
+            counts[px] = counts.get(px, 0) + 1
+    except Exception:
+        return "#8ab4f8"
+
+    best = None
+    score_best = -1.0
+    for (r, g, b), n in counts.items():
+        h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        score = (s ** 1.6) * (1.0 - abs(l - 0.55) * 1.4) * (n ** 0.35)
+        if score > score_best:
+            score_best = score
+            best = (h, l, s)
+
+    if best is None:
+        return "#8ab4f8"
+    h, l, s = best
+    l = min(max(l, 0.55), 0.72)
+    s = min(max(s, 0.45), 0.95)
+    r, g, b = colorsys.hls_to_rgb(h, l, s)
+    return "#%02x%02x%02x" % (int(r * 255 + 0.5), int(g * 255 + 0.5), int(b * 255 + 0.5))
+
+
+def build_thumb_pil(image_path: Path, dest_png: Path) -> bool:
+    if Image is None:
+        return False
+    dest_png.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest_png.parent), prefix=f".{dest_png.stem}.", suffix=".png")
+    os.close(fd)
+    try:
+        with Image.open(image_path) as raw:
+            try:
+                raw.seek(0)
+            except EOFError:
+                pass
+            im = raw.convert("RGB")
+        im.thumbnail((320, 320), Image.LANCZOS)
+        im.save(tmp_name, format="PNG", optimize=True)
+        os.replace(tmp_name, dest_png)
+        return True
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return False
+
+
+def extract_video_frame(video_path: Path, out_png: Path) -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    for args in (
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", "3", "-i", str(video_path), "-frames:v", "1", "-vf", "scale=1280:-1", str(out_png)],
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(video_path), "-frames:v", "1", "-vf", "scale=1280:-1", str(out_png)],
+    ):
+        try:
+            res = subprocess.run(args, check=False, timeout=20, capture_output=True)
+            if res.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+def clean_display_name(raw_title: str, workshop_id: str) -> str:
+    s = re.sub(r"\s+", " ", str(raw_title or "")).strip()
+    s = s.replace("|", "-").replace("\t", " ")
+    s = re.sub(r"\s*-\s*-\s*", " - ", s).strip(" -_")
+    if len(s) > 48:
+        cut = s[:48].rstrip()
+        if " " in cut and len(cut) > 24:
+            cut = cut.rsplit(" ", 1)[0]
+        s = cut.rstrip(" -_,.;:")
+    if not s:
+        s = f"Wallpaper {workshop_id}"
+    return f"{s} · WE"
+
+
+def build_look_id(raw_title: str, workshop_id: str, existing_ids: Set[str]) -> str:
+    norm = unicodedata.normalize("NFKD", str(raw_title or "")).encode("ascii", "ignore").decode("ascii").lower()
+    tokens = re.findall(r"[a-z0-9]+", norm)
+    slug = "-".join(tokens)[:36].rstrip("-")
+    base = f"wpe-{slug}" if slug else f"wpe-{workshop_id}"
+    if base not in existing_ids:
+        return base
+    cand = f"{base}-{workshop_id[-4:]}"
+    if cand not in existing_ids:
+        return cand
+    cand = f"{base}-{workshop_id}"
+    if cand not in existing_ids:
+        return cand
+    idx = 2
+    while f"{cand}-{idx}" in existing_ids:
+        idx += 1
+    return f"{cand}-{idx}"
+
+
+def find_preview(item_dir: Path, meta: dict) -> Optional[Path]:
+    prev = str(meta.get("preview") or "").strip()
+    if prev:
+        cand = item_dir / prev
+        if cand.is_file():
+            return cand
+    for p in sorted(item_dir.glob("preview.*")):
+        if p.is_file() and p.suffix.lower() in PREVIEW_EXTS:
+            return p
+    for p in sorted(item_dir.iterdir()):
+        if p.is_file() and p.suffix.lower() in PREVIEW_EXTS:
+            return p
+    return None
+
+
+def scan_existing(paths: Dict[str, Path]) -> Tuple[Set[str], Set[str], Set[int], Set[str]]:
+    wpe_ids: Set[str] = set()
+    look_ids: Set[str] = set()
+    video_sizes: Set[int] = set()
+    indexed_files: Set[str] = set()
+
+    wall_dir = paths["wall_dir"]
+    if wall_dir.is_dir():
+        for p in wall_dir.iterdir():
+            if not p.is_file():
+                continue
+            suf = p.suffix.lower()
+            if suf == ".wpe":
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                    wid = str(data.get("workshop_id") or "").strip()
+                    if wid:
+                        wpe_ids.add(wid)
+                except (OSError, ValueError):
+                    pass
+            elif suf in VIDEO_EXTS:
+                try:
+                    video_sizes.add(p.stat().st_size)
+                except OSError:
+                    pass
+
+    looks_dir = paths["looks_dir"]
+    wpe_re = re.compile(r'^\s*LOOK_WPE_ID\s*=\s*["\']?([^"\'\s]+)["\']?')
+    if looks_dir.is_dir():
+        for d in looks_dir.iterdir():
+            if not d.is_dir():
+                continue
+            look_ids.add(d.name)
+            conf = d / "look.conf"
+            if conf.is_file():
+                try:
+                    for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        m = wpe_re.match(line)
+                        if m:
+                            wpe_ids.add(m.group(1))
+                except OSError:
+                    pass
+
+    index_file = paths["index_file"]
+    if index_file.is_file():
+        for line in index_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            indexed_files.add(s.split("|", 1)[0])
+
+    return wpe_ids, look_ids, video_sizes, indexed_files
+
+
+def load_patch_text(paths: Dict[str, Path]) -> str:
+    tpl = paths["clock_template"]
+    if tpl.is_file():
+        return tpl.read_text(encoding="utf-8")
+    return json.dumps(STOCK_COOKIE_PATCH, indent=2) + "\n"
+
+
+def append_lines(path: Path, lines: List[str], header: str) -> None:
+    if not lines:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        existing = path.read_text(encoding="utf-8", errors="ignore")
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+    else:
+        existing = header + "\n"
+    atomic_write_text(path, existing + "\n".join(lines) + "\n")
+
+
+def import_item(
+    item_dir: Path,
+    paths: Dict[str, Path],
+    patch_text: str,
+    existing_wpe_ids: Set[str],
+    existing_look_ids: Set[str],
+    existing_video_sizes: Set[int],
+    indexed_files: Set[str],
+    dry_run: bool = False,
+) -> Tuple[str, Optional[str]]:
+    workshop_id = item_dir.name
+    if workshop_id in existing_wpe_ids:
+        return ("skipped_existing", None)
+
+    pj = item_dir / "project.json"
+    if not pj.is_file():
+        return ("skipped_invalid", None)
+    try:
+        meta = json.loads(pj.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ValueError):
+        return ("errors", None)
+    if not isinstance(meta, dict):
+        return ("errors", None)
+
+    if meta.get("preset") is not None or "dependency" in meta:
+        return ("skipped_presets", None)
+
+    wtype = str(meta.get("type") or "").strip().lower()
+    raw_title = str(meta.get("title") or "").strip()
+
+    if wtype in ("scene", "web"):
+        if wtype == "scene":
+            if not (bool(meta.get("file")) or any(item_dir.glob("*.pkg"))):
+                return ("skipped_invalid", None)
+        else:
+            rel_file = str(meta.get("file") or "").strip()
+            if not rel_file or not (item_dir / rel_file).is_file():
+                return ("skipped_invalid", None)
+
+        preview_path = find_preview(item_dir, meta)
+        if preview_path is None:
+            return ("errors", None)
+
+        look_id = build_look_id(raw_title, workshop_id, existing_look_ids)
+        display_name = clean_display_name(raw_title, workshop_id)
+        wall_filename = f"{look_id}.wpe"
+
+        if dry_run:
+            existing_wpe_ids.add(workshop_id)
+            existing_look_ids.add(look_id)
+            return (f"imported_{wtype}", look_id)
+
+        wpe_payload = {
+            "workshop_id": workshop_id,
+            "dir": str(item_dir.resolve()),
+            "type": wtype,
+            "title": raw_title,
+            "preview": str(preview_path.resolve()),
+        }
+        atomic_write_text(
+            paths["wall_dir"] / wall_filename,
+            json.dumps(wpe_payload, ensure_ascii=False, indent=2) + "\n",
+        )
+
+        thumb_dest = paths["thumbs_dir"] / f"{look_id}.png"
+        build_thumb_pil(preview_path, thumb_dest)
+        accent = compute_accent_pil(preview_path)
+
+        look_dir = paths["looks_dir"] / look_id
+        desc = f"wallpaper engine {wtype}, clock borrowed from {DEFAULT_CLOCK_LOOK}"
+        look_conf = (
+            f"# {display_name} - added by `hyprprofile wpe sync`\n"
+            f'LOOK_NAME="{sh_dq(display_name)}"\n'
+            f'LOOK_DESC="{sh_dq(desc)}"\n'
+            f'LOOK_WALL="{sh_dq(wall_filename)}"\n'
+            f'LOOK_ACCENT="{sh_dq(accent)}"\n'
+            f'LOOK_SCHEME="auto"\n'
+            f'LOOK_MODE="dark"\n'
+            f'LOOK_WPE_ID="{sh_dq(workshop_id)}"\n'
+        )
+        atomic_write_text(look_dir / "look.conf", look_conf)
+        atomic_write_text(look_dir / "patch.json", patch_text)
+
+        existing_wpe_ids.add(workshop_id)
+        existing_look_ids.add(look_id)
+        if wall_filename not in indexed_files:
+            indexed_files.add(wall_filename)
+        return (f"imported_{wtype}", f"{look_id}\t{wall_filename}|{display_name}|{accent}")
+
+    if wtype == "video":
+        rel_file = str(meta.get("file") or "").strip()
+        src = item_dir / rel_file if rel_file else None
+        if src is None or not src.is_file() or src.suffix.lower() not in VIDEO_EXTS:
+            return ("skipped_invalid", None)
+        try:
+            sz = src.stat().st_size
+        except OSError:
+            return ("errors", None)
+        if sz in existing_video_sizes:
+            return ("skipped_existing", None)
+
+        look_id = build_look_id(raw_title, workshop_id, existing_look_ids)
+        display_name = clean_display_name(raw_title, workshop_id)
+        ext = src.suffix.lower()
+        wall_filename = f"{look_id}{ext}"
+
+        if dry_run:
+            existing_wpe_ids.add(workshop_id)
+            existing_look_ids.add(look_id)
+            existing_video_sizes.add(sz)
+            return ("imported_videos", look_id)
+
+        dest = paths["wall_dir"] / wall_filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+
+        accent = "#8ab4f8"
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tmp_frame = Path(tf.name)
+        try:
+            if extract_video_frame(dest, tmp_frame):
+                build_thumb_pil(tmp_frame, paths["thumbs_dir"] / f"{look_id}.png")
+                accent = compute_accent_pil(tmp_frame)
+        finally:
+            tmp_frame.unlink(missing_ok=True)
+
+        look_dir = paths["looks_dir"] / look_id
+        desc = f"animated, clock borrowed from {DEFAULT_CLOCK_LOOK}"
+        look_conf = (
+            f"# {display_name} - added by `hyprprofile wpe sync`\n"
+            f'LOOK_NAME="{sh_dq(display_name)}"\n'
+            f'LOOK_DESC="{sh_dq(desc)}"\n'
+            f'LOOK_WALL="{sh_dq(wall_filename)}"\n'
+            f'LOOK_ACCENT="{sh_dq(accent)}"\n'
+            f'LOOK_SCHEME="auto"\n'
+            f'LOOK_MODE="dark"\n'
+            f'LOOK_WPE_ID="{sh_dq(workshop_id)}"\n'
+        )
+        atomic_write_text(look_dir / "look.conf", look_conf)
+        atomic_write_text(look_dir / "patch.json", patch_text)
+
+        existing_wpe_ids.add(workshop_id)
+        existing_look_ids.add(look_id)
+        existing_video_sizes.add(sz)
+        indexed_files.add(wall_filename)
+        return ("imported_videos", f"{look_id}\t{wall_filename}|{display_name}|{accent}")
+
+    return ("skipped_invalid", None)
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    workshop_dir = Path(args.workshop_dir)
+    if not workshop_dir.is_dir():
+        print(f"err: workshop directory not found: {workshop_dir}", file=sys.stderr)
+        return 1
+
+    existing_wpe_ids, existing_look_ids, existing_video_sizes, indexed_files = scan_existing(paths)
+    patch_text = load_patch_text(paths)
+
+    counts = {
+        "imported_scene": 0,
+        "imported_web": 0,
+        "imported_videos": 0,
+        "skipped_existing": 0,
+        "skipped_presets": 0,
+        "skipped_invalid": 0,
+        "errors": 0,
+    }
+    new_index_lines: List[str] = []
+    new_order_lines: List[str] = []
+
+    try:
+        for entry in sorted(workshop_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            status, payload = import_item(
+                entry,
+                paths,
+                patch_text,
+                existing_wpe_ids,
+                existing_look_ids,
+                existing_video_sizes,
+                indexed_files,
+                dry_run=args.dry_run,
+            )
+            counts[status] = counts.get(status, 0) + 1
+            if not args.dry_run and payload and "\t" in payload:
+                look_id, index_line = payload.split("\t", 1)
+                new_order_lines.append(look_id)
+                new_index_lines.append(index_line)
+    finally:
+        if not args.dry_run:
+            append_lines(
+                paths["index_file"],
+                new_index_lines,
+                "# <file>|<display name>|<accent colour for the picker dot>",
+            )
+            append_lines(
+                paths["order_file"],
+                new_order_lines,
+                "# Menu order. One look id per line.",
+            )
+
+    print(
+        f"imported_scenes={counts['imported_scene']} "
+        f"imported_web={counts['imported_web']} "
+        f"imported_videos={counts['imported_videos']} "
+        f"skipped_existing={counts['skipped_existing']} "
+        f"skipped_presets={counts['skipped_presets']} "
+        f"skipped_invalid={counts['skipped_invalid']} "
+        f"errors={counts['errors']}"
+    )
+    return 0 if counts["errors"] == 0 else 1
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    raw = args.target
+    item_dir = Path(raw)
+    if not item_dir.is_dir():
+        item_dir = Path(args.workshop_dir) / raw
+    if not item_dir.is_dir():
+        print(f"err: workshop item not found: {raw}", file=sys.stderr)
+        return 1
+
+    existing_wpe_ids, existing_look_ids, existing_video_sizes, indexed_files = scan_existing(paths)
+    patch_text = load_patch_text(paths)
+    status, payload = import_item(
+        item_dir,
+        paths,
+        patch_text,
+        existing_wpe_ids,
+        existing_look_ids,
+        existing_video_sizes,
+        indexed_files,
+        dry_run=False,
+    )
+    look_id = ""
+    if payload and "\t" in payload:
+        look_id, index_line = payload.split("\t", 1)
+        append_lines(
+            paths["index_file"],
+            [index_line],
+            "# <file>|<display name>|<accent colour for the picker dot>",
+        )
+        append_lines(
+            paths["order_file"],
+            [look_id],
+            "# Menu order. One look id per line.",
+        )
+
+    print(f"status={status} look={look_id or '-'}")
+    if args.apply and look_id:
+        res = subprocess.run(["hyprprofile", "look", look_id], check=False)
+        return res.returncode
+    return 0 if status.startswith("imported_") or status == "skipped_existing" else 1
+
+
+def cmd_list(_args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    wall_dir = paths["wall_dir"]
+    if not wall_dir.is_dir():
+        return 0
+    for p in sorted(wall_dir.glob("*.wpe")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            continue
+        print(
+            f"{p.stem}\t{data.get('workshop_id', '')}\t{data.get('type', '')}\t{data.get('title', '')}"
+        )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync Steam Wallpaper Engine items into hyprprofile")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_sync = sub.add_parser("sync", help="Import all new scenes, web items, and videos")
+    p_sync.add_argument("--workshop-dir", default=DEFAULT_WORKSHOP_DIR)
+    p_sync.add_argument("--dry-run", action="store_true")
+
+    p_add = sub.add_parser("add", help="Import a single Workshop ID or folder path")
+    p_add.add_argument("target")
+    p_add.add_argument("--workshop-dir", default=DEFAULT_WORKSHOP_DIR)
+    p_add.add_argument("--apply", action="store_true")
+
+    sub.add_parser("list", help="List imported .wpe looks")
+
+    args = parser.parse_args()
+    if args.cmd in (None, "sync"):
+        if not hasattr(args, "workshop_dir"):
+            args.workshop_dir = DEFAULT_WORKSHOP_DIR
+            args.dry_run = False
+        return cmd_sync(args)
+    if args.cmd == "add":
+        return cmd_add(args)
+    if args.cmd == "list":
+        return cmd_list(args)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

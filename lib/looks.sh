@@ -60,7 +60,7 @@ look_load() {
   LOOK_DESC=""
   LOOK_WALL=""
   LOOK_ACCENT="#8ab4f8"
-  LOOK_SCHEME="scheme-tonal-spot"
+  LOOK_SCHEME="auto"
   LOOK_MODE="dark"
   # shellcheck disable=SC1090
   source "$LOOKS_DIR/$id/look.conf"
@@ -84,6 +84,111 @@ look_wall_path() {
 
 # id <TAB> name <TAB> accent <TAB> wallpaper <TAB> thumb <TAB> description
 look_entries() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$LOOKS_DIR" "$WALLPAPER_DIR" "$WALLPAPER_THUMBS" <<'PY'
+import os, re, sys
+from pathlib import Path
+
+looks_dir = Path(sys.argv[1])
+wall_dir = Path(sys.argv[2])
+thumbs_dir = Path(sys.argv[3])
+order_file = looks_dir / "order.conf"
+
+if not looks_dir.is_dir():
+    raise SystemExit(0)
+
+ordered = []
+seen = set()
+if order_file.is_file():
+    for raw in order_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        lid = s.split()[0]
+        if lid in seen:
+            continue
+        if (looks_dir / lid / "look.conf").is_file():
+            seen.add(lid)
+            ordered.append(lid)
+
+for entry in sorted(looks_dir.iterdir(), key=lambda p: p.name):
+    if not entry.is_dir():
+        continue
+    lid = entry.name
+    if lid in seen:
+        continue
+    if (entry / "look.conf").is_file():
+        seen.add(lid)
+        ordered.append(lid)
+
+kv_re = re.compile(r'^\s*(?:export\s+)?(LOOK_NAME|LOOK_DESC|LOOK_WALL|LOOK_ACCENT)\s*=\s*(.*)$')
+
+def unquote(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        return re.sub(r'\\(["\\$`])', r'\1', inner)
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1]
+    if " #" in val:
+        val = val.split(" #", 1)[0].rstrip()
+    return val
+
+def clean_field(s: str) -> str:
+    return s.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+thumb_exts = (".jpg", ".png", ".jpeg", ".webp")
+out_lines = []
+for lid in ordered:
+    conf = looks_dir / lid / "look.conf"
+    vals = {
+        "LOOK_NAME": lid,
+        "LOOK_DESC": "",
+        "LOOK_WALL": "",
+        "LOOK_ACCENT": "#8ab4f8",
+    }
+    try:
+        lines = conf.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        continue
+    for line in lines:
+        m = kv_re.match(line)
+        if m:
+            vals[m.group(1)] = unquote(m.group(2))
+
+    look_wall = vals["LOOK_WALL"]
+    path = ""
+    thumb = ""
+    if look_wall:
+        cand = Path(look_wall) if look_wall.startswith("/") else (wall_dir / look_wall)
+        if cand.is_file():
+            path = str(cand)
+        wp_id = os.path.splitext(os.path.basename(look_wall))[0]
+        for ext in thumb_exts:
+            tc = thumbs_dir / f"{wp_id}{ext}"
+            if tc.is_file():
+                thumb = str(tc)
+                break
+        if not thumb:
+            thumb = path
+
+    out_lines.append(
+        "\t".join([
+            clean_field(lid),
+            clean_field(vals["LOOK_NAME"]),
+            clean_field(vals["LOOK_ACCENT"]),
+            clean_field(path),
+            clean_field(thumb),
+            clean_field(vals["LOOK_DESC"]),
+        ])
+    )
+
+if out_lines:
+    sys.stdout.write("\n".join(out_lines) + "\n")
+PY
+    return 0
+  fi
+
   local id path thumb
   while read -r id; do
     [[ -n $id ]] || continue
@@ -147,7 +252,7 @@ ii_merge() {
   if command -v jq >/dev/null 2>&1; then
     # jq's * merges objects recursively and replaces scalars and arrays, which
     # is what a patch should do.
-    jq -s 'reduce .[] as $x ({}; . * $x)' "$II_CONFIG" "$@" >"$tmp" || rc=$?
+    jq -s '.[0].background.widgets.clock.cookie = {} | reduce .[] as $x ({}; . * $x)' "$II_CONFIG" "$@" >"$tmp" || rc=$?
   else
     python3 - "$II_CONFIG" "$tmp" "$@" <<'PY' || rc=$?
 import json, sys
@@ -288,7 +393,7 @@ print(d.get("background",{}).get("widgets",{}).get("clock",{}).get("style","cook
 # interlocking settings; naming an existing look is a far better interface
 # than asking for twelve values, and it keeps every look's patch complete.
 look_new() {
-  local src="" id="" name="" accent="" scheme="scheme-tonal-spot" mode="dark"
+  local src="" id="" name="" accent="" scheme="auto" mode="dark"
   local clock_from="illogical" apply=0 force=0
 
   while (( $# )); do

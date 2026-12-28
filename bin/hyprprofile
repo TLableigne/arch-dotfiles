@@ -21,6 +21,10 @@ BACKUP_DIR="$ROOT/backups"
 THEME_DIR="${HYPRPROFILE_THEMES:-$ROOT/themes}"
 LOG_FILE="$STATE_DIR/switch.log"
 LOCK_FILE="$STATE_DIR/lock"
+VIDEO_STOP_STATE="$STATE_DIR/video-stop-mode"
+MENU_VIEW_STATE="$STATE_DIR/menu-view"
+MPVPAPER_GUARD="$HOME/.local/bin/hypr-mpvpaper-guard"
+WPE_SYNC="$HOME/.local/bin/hypr-wpe-sync"
 
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -184,6 +188,113 @@ publish_state() {
       "$(json_escape "$wall")" "$(json_escape "$wallname")" \
       "$(json_escape "$look")" "$(json_escape "$lookname")"
   ) >"$STATE_DIR/current.json.tmp" && mv -f "$STATE_DIR/current.json.tmp" "$STATE_DIR/current.json"
+}
+
+video_stop_mode() {
+  local v=""
+  [[ -f $VIDEO_STOP_STATE ]] && v=$(tr -d '[:space:]' <"$VIDEO_STOP_STATE" 2>/dev/null || true)
+  if [[ $v == "all" ]]; then printf 'all\n'; else printf 'one\n'; fi
+}
+
+video_stop_set() {
+  local target=$1
+  case $target in
+    one|all) ;;
+    *) die "usage: hyprprofile video-stop [one|all|toggle|status]" ;;
+  esac
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$target" >"$VIDEO_STOP_STATE.tmp" && mv -f "$VIDEO_STOP_STATE.tmp" "$VIDEO_STOP_STATE"
+  if [[ -x $MPVPAPER_GUARD ]]; then
+    "$MPVPAPER_GUARD" --reload >/dev/null 2>&1 || true
+  fi
+}
+
+video_stop_toggle() {
+  local cur next
+  cur=$(video_stop_mode)
+  if [[ $cur == "all" ]]; then next="one"; else next="all"; fi
+  video_stop_set "$next"
+  printf '%s\n' "$next"
+}
+
+video_stop_prompt_label() {
+  if [[ $(video_stop_mode) == "all" ]]; then
+    printf 'stop 2 écrans\n'
+  else
+    printf 'stop 1 écran\n'
+  fi
+}
+
+cmd_video_stop() {
+  case ${1:-status} in
+    status|"") video_stop_mode ;;
+    one|all)   video_stop_set "$1"; printf '%s\n' "$1" ;;
+    toggle)    video_stop_toggle ;;
+    *)         die "usage: hyprprofile video-stop [one|all|toggle|status]" ;;
+  esac
+}
+
+cmd_wpe() {
+  [[ -x $WPE_SYNC ]] || die "hypr-wpe-sync is not installed at $WPE_SYNC"
+  exec "$WPE_SYNC" "$@"
+}
+
+menu_view_mode() {
+  local v=""
+  [[ -f $MENU_VIEW_STATE ]] && v=$(tr -d '[:space:]' <"$MENU_VIEW_STATE" 2>/dev/null || true)
+  if [[ $v == "grid" ]]; then printf 'grid\n'; else printf 'compact\n'; fi
+}
+
+menu_view_set() {
+  local target=$1
+  case $target in
+    compact|grid) ;;
+    *) die "usage: hyprprofile menu-view [compact|grid|toggle|status]" ;;
+  esac
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$target" >"$MENU_VIEW_STATE.tmp" && mv -f "$MENU_VIEW_STATE.tmp" "$MENU_VIEW_STATE"
+}
+
+menu_view_toggle() {
+  local cur next
+  cur=$(menu_view_mode)
+  if [[ $cur == "grid" ]]; then next="compact"; else next="grid"; fi
+  menu_view_set "$next"
+  printf '%s\n' "$next"
+}
+
+cmd_menu_view() {
+  case ${1:-status} in
+    status|"")    menu_view_mode ;;
+    compact|grid) menu_view_set "$1"; printf '%s\n' "$1" ;;
+    toggle)       menu_view_toggle ;;
+    *)            die "usage: hyprprofile menu-view [compact|grid|toggle|status]" ;;
+  esac
+}
+
+grid_columns_for_monitor() {
+  if ! command -v hyprctl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    printf '4\n'
+    return 0
+  fi
+  hyprctl monitors -j 2>/dev/null | python3 -c '
+import json, sys
+try:
+    mons = json.load(sys.stdin)
+except Exception:
+    print(4); raise SystemExit
+mon = next((m for m in mons if m.get("focused") and not m.get("disabled")), None)
+if mon is None:
+    mon = next((m for m in mons if not m.get("disabled")), None)
+if mon is None:
+    print(4); raise SystemExit
+w = float(mon.get("width") or 0)
+h = float(mon.get("height") or 0)
+if int(mon.get("transform") or 0) in (1, 3, 5, 7):
+    w, h = h, w
+scale = float(mon.get("scale") or 1.0) or 1.0
+print(4 if (w / scale) >= 1920 else 3)
+' 2>/dev/null || printf '4\n'
 }
 
 # True when the path is a symlink we own (points somewhere under $ROOT).
@@ -479,12 +590,20 @@ cmd_next() {
 # string: rofi and fuzzel both trim and re-render rows, so matching the text
 # back to a row is unreliable - and when it fails, the switch silently does
 # nothing, which is indistinguishable from a broken switcher.
-PICK_TEXT=(); PICK_MARKUP=(); PICK_ICON=(); PICK_KEY=()
+PICK_TEXT=(); PICK_MARKUP=(); PICK_GRID_MARKUP=(); PICK_ICON=(); PICK_KEY=()
 
-pick_reset() { PICK_TEXT=(); PICK_MARKUP=(); PICK_ICON=(); PICK_KEY=(); }
+pick_reset() { PICK_TEXT=(); PICK_MARKUP=(); PICK_GRID_MARKUP=(); PICK_ICON=(); PICK_KEY=(); }
 
-pick_add() { # pick_add <key> <plain text> <pango markup> [icon path]
-  PICK_KEY+=("$1"); PICK_TEXT+=("$2"); PICK_MARKUP+=("$3"); PICK_ICON+=("${4:-}")
+pick_add() { # pick_add <key> <plain text> <pango markup> [icon path] [grid markup]
+  PICK_KEY+=("$1"); PICK_TEXT+=("$2"); PICK_MARKUP+=("$3"); PICK_ICON+=("${4:-}"); PICK_GRID_MARKUP+=("${5:-$3}")
+}
+
+pick_prepend() { # pick_prepend <key> <plain text> <pango markup> [icon path] [grid markup]
+  PICK_KEY=("$1" ${PICK_KEY+"${PICK_KEY[@]}"})
+  PICK_TEXT=("$2" ${PICK_TEXT+"${PICK_TEXT[@]}"})
+  PICK_MARKUP=("$3" ${PICK_MARKUP+"${PICK_MARKUP[@]}"})
+  PICK_ICON=("${4:-}" ${PICK_ICON+"${PICK_ICON[@]}"})
+  PICK_GRID_MARKUP=("${5:-$3}" ${PICK_GRID_MARKUP+"${PICK_GRID_MARKUP[@]}"})
 }
 
 choose_picker() {
@@ -503,10 +622,14 @@ choose_picker() {
 
 # Render the entries for a launcher. Written straight to the pipe because a
 # bash variable cannot carry the NUL that separates a row from its icon.
-pick_feed() { # pick_feed markup|plain
+pick_feed() { # pick_feed markup|grid|plain
   local i t
   for i in "${!PICK_TEXT[@]}"; do
-    if [[ $1 == markup ]]; then t=${PICK_MARKUP[i]}; else t=${PICK_TEXT[i]}; fi
+    case $1 in
+      markup) t=${PICK_MARKUP[i]} ;;
+      grid)   t=${PICK_GRID_MARKUP[i]} ;;
+      *)      t=${PICK_TEXT[i]} ;;
+    esac
     if [[ -n ${PICK_ICON[i]} ]]; then
       printf '%s\0icon\x1f%s\n' "$t" "${PICK_ICON[i]}"
     else
@@ -515,9 +638,60 @@ pick_feed() { # pick_feed markup|plain
   done
 }
 
+# Extended rectangular thumbnail grid using rofi (Wayland native).
+# Returns 10 on Tab (1/2-screen toggle), 11 on Ctrl+E (compact/grid toggle).
+pick_run_grid() { # pick_run_grid <prompt> <accent hex> [selected_idx]
+  local prompt=$1 accent=${2:-#8ab4f8} selected_idx=${3:-}
+  if ! command -v rofi >/dev/null 2>&1; then
+    warn "rofi is not installed - falling back to compact picker"
+    pick_run "$prompt" "$accent" "$selected_idx" "[Tab] 1/2 écrans · [Ctrl+E] grille" 1
+    return $?
+  fi
+
+  local cols win_w="82%"
+  cols=$(grid_columns_for_monitor)
+  [[ $cols == "3" ]] && win_w="86%"
+
+  local -a rargs=(
+    -dmenu -i -format i -markup-rows -show-icons -matching fuzzy
+    -p "$prompt"
+    -kb-element-next ""
+    -kb-row-tab ""
+    -kb-move-end ""
+    -kb-custom-1 "Tab"
+    -kb-custom-2 "Control+e"
+  )
+  [[ -n $selected_idx ]] && rargs+=(-selected-row "$selected_idx")
+  local theme="${HYPRPROFILE_ROFI_GRID_THEME:-$THEME_DIR/hyprprofile-grid.rasi}"
+  if [[ -f $theme ]]; then
+    rargs+=(-no-config -theme "$theme" -theme-str "* { accent: ${accent}; } window { width: ${win_w}; } listview { columns: ${cols}; }")
+  fi
+
+  local errs choice rrc=0
+  errs=$(mktemp)
+  choice=$(pick_feed grid | rofi "${rargs[@]}" 2>"$errs") || rrc=$?
+  if [[ -z ${choice:-} && $rrc -ne 10 && $rrc -ne 11 && -s $errs ]] && grep -qiE 'error|parse|cannot' "$errs"; then
+    warn "rofi rejected $theme (see $LOG_FILE)"
+    log "rofi grid theme error: $(tr '\n' ' ' <"$errs")"
+  fi
+  rm -f "$errs"
+
+  if (( rrc == 10 || rrc == 11 )); then
+    if [[ ${choice:-} =~ ^[0-9]+$ ]] && (( choice < ${#PICK_KEY[@]} )); then
+      printf '%s\n' "$choice"
+    fi
+    return "$rrc"
+  fi
+  (( rrc == 0 )) || return 0
+  [[ -n ${choice:-} ]] || return 0
+  [[ $choice =~ ^[0-9]+$ ]] || { warn "grid picker returned \"$choice\" instead of an index"; return 0; }
+  (( choice < ${#PICK_KEY[@]} )) || return 0
+  printf '%s\n' "$choice"
+}
+
 # Prints the chosen index, or nothing when the user cancelled.
-pick_run() { # pick_run <prompt> <accent hex>
-  local prompt=$1 accent=${2:-#8ab4f8} picker choice i
+pick_run() { # pick_run <prompt> <accent hex> [selected_idx] [placeholder] [enable_tab_toggle]
+  local prompt=$1 accent=${2:-#8ab4f8} selected_idx=${3:-} placeholder=${4:-} enable_tab_toggle=${5:-0} picker choice i
   # The caller checks for a picker first: pick_run itself runs inside a command
   # substitution, where `die` would only kill the subshell.
   picker=$(choose_picker) || return 1
@@ -544,11 +718,24 @@ pick_run() { # pick_run <prompt> <accent hex>
       rm -f "$errs"
       ;;
     fuzzel)
-      local -a fargs=(--dmenu --index --prompt "$prompt " --lines "$(( ${#PICK_TEXT[@]} > 12 ? 12 : ${#PICK_TEXT[@]} ))")
+      local -a fargs=(--dmenu --index --match-mode fzf --width 44 --prompt "$prompt " --lines "$(( ${#PICK_TEXT[@]} > 12 ? 12 : ${#PICK_TEXT[@]} ))")
       local fconf="$THEME_DIR/hyprprofile-fuzzel.ini"
       [[ -f $fconf ]] && fargs+=(--config "$fconf")
+      if (( enable_tab_toggle )); then
+        fargs+=(--override="key-bindings.execute-or-next=none" --override="key-bindings.custom-1=Tab" --override="key-bindings.cursor-end=End" --override="key-bindings.custom-2=Control+e")
+        [[ -n $placeholder ]] && fargs+=(--placeholder "$placeholder")
+        [[ -n $selected_idx ]] && fargs+=(--select-index "$selected_idx")
+      fi
       fargs+=(--border-color "$(hex_to_rgba "$accent" ff)")
-      choice=$(pick_feed plain | fuzzel "${fargs[@]}" 2>/dev/null)
+      local frc=0
+      choice=$(pick_feed plain | fuzzel "${fargs[@]}" 2>/dev/null) || frc=$?
+      if (( enable_tab_toggle && (frc == 10 || frc == 11) )); then
+        if [[ ${choice:-} =~ ^[0-9]+$ ]] && (( choice < ${#PICK_KEY[@]} )); then
+          printf '%s\n' "$choice"
+        fi
+        return "$frc"
+      fi
+      (( frc == 0 )) || return 0
       ;;
     *)
       # No index support: fall back to matching the text back to a row, after
@@ -608,7 +795,15 @@ dot() { # dot <hex> <active 0|1>
 # its own accent - filled for the one in use, hollow for the rest - so you can
 # see which is which without reading the names.
 cmd_menu() {
-  local what=${1:-all} depth=${2:-0}
+  local what="all" depth=0 view_override="" a
+  for a in "$@"; do
+    case $a in
+      --grid)    view_override="grid" ;;
+      --compact) view_override="compact" ;;
+      [0-9]*)    depth=$a ;;
+      *)         what=$a ;;
+    esac
+  done
   choose_picker >/dev/null ||
     die "no picker installed - the menu needs one of fuzzel, rofi, wofi, tofi or dmenu"
   pick_reset
@@ -617,24 +812,38 @@ cmd_menu() {
   cur=$(current_profile) || cur=
   lcur=$(look_current 2>/dev/null) || lcur=
   # Tint the picker's border with the accent of whatever is actually showing.
-  local id nm ac path thumb desc
-  if [[ -n $lcur && $cur == "$LOOK_PROFILE" ]]; then
-    while IFS=$'\t' read -r id nm ac path thumb desc; do
-      [[ $id == "$lcur" ]] && { accent_now=$ac; break; }
-    done < <(look_entries)
-  elif [[ -n $cur ]]; then
-    accent_now=$( load_profile "$cur" >/dev/null 2>&1; printf '%s' "${ACCENT:-#8ab4f8}" )
-  fi
-
+  local id nm ac path thumb desc accent_found=0
   if [[ $what == all || $what == looks ]]; then
     while IFS=$'\t' read -r id nm ac path thumb desc; do
       local on=0
-      [[ $cur == "$LOOK_PROFILE" && $id == "$lcur" ]] && on=1
-      pick_add "look:$id" \
-        "$( (( on )) && printf '\u25cf' || printf '\u25cb' )  $nm" \
-        "$(dot "$ac" $on)  <b>$(pango "$nm")</b>$( [[ -n $desc ]] && printf '  <span alpha="45%%">%s</span>' "$(pango "$desc")" )" \
-        "$thumb"
+      if [[ $cur == "$LOOK_PROFILE" && $id == "$lcur" ]]; then
+        on=1
+        accent_now=$ac
+        accent_found=1
+      fi
+      if (( on )); then
+        pick_prepend "look:$id" \
+          "$(printf '\u25cf')  $nm" \
+          "$(dot "$ac" 1)  <b>$(pango "$nm")</b>$( [[ -n $desc ]] && printf '  <span alpha="45%%">%s</span>' "$(pango "$desc")" )" \
+          "$thumb" \
+          "$(dot "$ac" 1)  <b>$(pango "$nm")</b>"
+      else
+        pick_add "look:$id" \
+          "$(printf '\u25cb')  $nm" \
+          "$(dot "$ac" 0)  <b>$(pango "$nm")</b>$( [[ -n $desc ]] && printf '  <span alpha="45%%">%s</span>' "$(pango "$desc")" )" \
+          "$thumb" \
+          "$(dot "$ac" 0)  <b>$(pango "$nm")</b>"
+      fi
     done < <(look_entries)
+  fi
+  if (( ! accent_found )); then
+    if [[ -n $lcur && $cur == "$LOOK_PROFILE" ]]; then
+      while IFS=$'\t' read -r id nm ac path thumb desc; do
+        [[ $id == "$lcur" ]] && { accent_now=$ac; break; }
+      done < <(look_entries)
+    elif [[ -n $cur ]]; then
+      accent_now=$( load_profile "$cur" >/dev/null 2>&1; printf '%s' "${ACCENT:-#8ab4f8}" )
+    fi
   fi
 
   # Profiles that are not the looks' host - the Clean rice, and anything else
@@ -665,19 +874,55 @@ cmd_menu() {
   fi
 
   if [[ $what == wallpapers ]]; then
+    local wcur; wcur=$(wp_current 2>/dev/null) || wcur=
     while IFS=$'\t' read -r id nm ac path thumb; do
-      local wcur; wcur=$(wp_current 2>/dev/null) || wcur=
       local on=0; [[ $id == "$wcur" ]] && on=1
-      pick_add "wall:$id" \
-        "$( (( on )) && printf '\u25cf' || printf '\u25cb' )  $nm" \
-        "$(dot "$ac" $on)  $(pango "$nm")" "$thumb"
+      if (( on )); then
+        pick_prepend "wall:$id" \
+          "$(printf '\u25cf')  $nm" \
+          "$(dot "$ac" 1)  $(pango "$nm")" "$thumb"
+      else
+        pick_add "wall:$id" \
+          "$(printf '\u25cb')  $nm" \
+          "$(dot "$ac" 0)  $(pango "$nm")" "$thumb"
+      fi
     done < <(wp_entries)
   fi
 
   (( ${#PICK_KEY[@]} )) || die "nothing to pick from"
 
-  local idx key
-  idx=$(pick_run "style" "$accent_now") || return 1
+  local view selected_idx="" idx="" prc=0 prompt key
+  view=${view_override:-$(menu_view_mode)}
+  while true; do
+    prompt="style · $(video_stop_prompt_label)"
+    prc=0
+    if [[ $view == "grid" ]] && command -v rofi >/dev/null 2>&1; then
+      idx=$(pick_run_grid "$prompt" "$accent_now" "$selected_idx") || prc=$?
+    else
+      idx=$(pick_run "$prompt" "$accent_now" "$selected_idx" "[Tab] 1/2 écrans · [Ctrl+E] grille" 1) || prc=$?
+    fi
+    if (( prc == 10 )); then
+      video_stop_toggle >/dev/null
+      if [[ ${idx:-} =~ ^[0-9]+$ ]] && (( idx < ${#PICK_KEY[@]} )); then
+        selected_idx=$idx
+      fi
+      continue
+    fi
+    if (( prc == 11 )); then
+      view=$(menu_view_toggle)
+      if [[ $view == "grid" ]] && ! command -v rofi >/dev/null 2>&1; then
+        warn "rofi is not installed - keeping compact menu"
+        menu_view_set compact
+        view="compact"
+      fi
+      if [[ ${idx:-} =~ ^[0-9]+$ ]] && (( idx < ${#PICK_KEY[@]} )); then
+        selected_idx=$idx
+      fi
+      continue
+    fi
+    (( prc == 0 )) || return "$prc"
+    break
+  done
   [[ -n ${idx:-} ]] || { info "cancelled"; return 0; }
 
   key=${PICK_KEY[idx]}
@@ -685,7 +930,10 @@ cmd_menu() {
     # The divider is not an entry. Re-open the menu so a mis-click is not a
     # dead end - but count the re-entries, because a picker that keeps handing
     # back the same row would otherwise spin here forever.
-    noop)    (( depth < 4 )) && cmd_menu "$what" $(( depth + 1 )) ;;
+    noop)    if (( depth < 4 )); then
+               if [[ -n $view_override ]]; then cmd_menu "$what" $(( depth + 1 )) "--$view_override"
+               else cmd_menu "$what" $(( depth + 1 )); fi
+             fi ;;
     look:*)  look_apply "${key#look:}"; publish_state "$(current_profile || true)"; refresh_bars ;;
     style:*) cmd_set "${key#style:}" ;;
     wall:*)  wp_apply "${key#wall:}"; publish_state "$cur"; refresh_bars ;;
@@ -723,6 +971,8 @@ cmd_status() {
   printf '%sactive%s    %s\n' "$C_B" "$C_RST" "${cur:-<none>}"
   printf '%slook%s      %s\n' "$C_B" "$C_RST" "${lcur:-<none>}"
   printf '%swallpaper%s %s\n' "$C_B" "$C_RST" "${wcur:-<none>}"
+  printf '%svideo-stop%s %s\n' "$C_B" "$C_RST" "$(video_stop_mode)"
+  printf '%smenu-view%s  %s\n' "$C_B" "$C_RST" "$(menu_view_mode)"
   [[ -f $STATE_DIR/previous ]] &&
     printf '%sprevious%s  %s\n' "$C_B" "$C_RST" "$(<"$STATE_DIR/previous")"
   printf '%shyprland%s  ' "$C_B" "$C_RST"
@@ -894,9 +1144,12 @@ cmd_doctor() {
     # Video wallpapers go through mpvpaper, and their thumbnail and palette
     # come from a frame ffmpeg pulls out. Only worth saying when one is
     # actually in the set.
-    local has_video=0 vid
+    local has_video=0 has_wpe=0 vid
     while IFS=$'\t' read -r _ _ _ vid _; do
-      case ${vid,,} in *.mp4|*.webm|*.mkv|*.avi|*.mov) has_video=1; break ;; esac
+      case ${vid,,} in
+        *.mp4|*.webm|*.mkv|*.avi|*.mov) has_video=1 ;;
+        *.wpe) has_wpe=1 ;;
+      esac
     done < <(look_entries)
     if (( has_video )); then
       command -v mpvpaper >/dev/null 2>&1 || {
@@ -905,6 +1158,11 @@ cmd_doctor() {
       command -v ffmpeg >/dev/null 2>&1 || {
         printf '  %swarn%s ffmpeg is missing - video wallpapers get no thumbnail and\n' "$C_YEL" "$C_RST"
         printf '       no palette. fix: sudo pacman -S ffmpeg\n'; }
+    fi
+    if (( has_wpe )); then
+      command -v linux-wallpaperengine >/dev/null 2>&1 || {
+        printf '  %swarn%s a look uses a Wallpaper Engine scene/web but linux-wallpaperengine is not installed\n' "$C_YEL" "$C_RST"
+        printf '       fix: yay -S linux-wallpaperengine-git\n'; }
     fi
 
     if ! ii_have_merger 2>/dev/null; then
@@ -1019,7 +1277,8 @@ hyprprofile - switch between complete Hyprland rices, live.
 
 usage:
   hyprprofile                        the picker: looks, then other setups
-  hyprprofile menu [looks|wallpapers]
+  hyprprofile menu [looks|wallpapers] [--grid|--compact]
+                                     open picker (Tab: 1/2 screens, Ctrl+E: grid)
   hyprprofile look [id|next|list|current]
                                      wear a look - wallpaper, the palette
                                      derived from it, and the desktop clock
@@ -1038,6 +1297,14 @@ usage:
   hyprprofile wallpaper [id|next|list|current]
                                      set only the wallpaper, keeping the look's
                                      clock - mostly a building block for `look`
+  hyprprofile video-stop [one|all|toggle|status]
+                                     stop video wallpapers on 1 or 2 monitors
+                                     during fullscreen games (also Tab in menu)
+  hyprprofile menu-view [compact|grid|toggle|status]
+                                     default SUPER+Y layout (also Ctrl+E in menu)
+  hyprprofile wpe [sync|add <id>|list]
+                                     sync Steam Wallpaper Engine scenes/web
+                                     and new videos into the look menu
   hyprprofile status                 what is active and how the links look
   hyprprofile doctor                 diagnose entrypoint, deps and link problems
   hyprprofile repair                 re-create the active profile's links
@@ -1137,6 +1404,9 @@ case ${1:-menu} in
   menu|pick)    shift; cmd_menu "$@" ;;
   look|looks)   shift; cmd_look "$@" ;;
   wallpaper|wall|wp) shift; cmd_wallpaper "$@" ;;
+  video-stop|vstop)  shift; cmd_video_stop "$@" ;;
+  menu-view|view)    shift; cmd_menu_view "$@" ;;
+  wpe|workshop)      shift; cmd_wpe "$@" ;;
   status)       shift; cmd_status "$@" ;;
   doctor|check) shift; cmd_doctor "$@" ;;
   repair|relink) shift; cmd_repair "$@" ;;
