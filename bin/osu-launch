@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BACKEND="${OSU_BACKEND:-wayland}"
+ARGS=()
+
+for arg in "$@"; do
+    case "$arg" in
+        --wayland)
+            BACKEND="wayland"
+            ;;
+        --x11|--xwayland)
+            BACKEND="x11"
+            ;;
+        *)
+            ARGS+=("$arg")
+            ;;
+    esac
+done
+
+UID_NUM="$(id -u)"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${UID_NUM}}"
+
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+
+if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    for sock in "${XDG_RUNTIME_DIR}"/wayland-[0-9]*; do
+        if [[ -S "$sock" ]]; then
+            export WAYLAND_DISPLAY="$(basename "$sock")"
+            break
+        fi
+    done
+fi
+
+if [[ -z "${DISPLAY:-}" ]]; then
+    for xsock in /tmp/.X11-unix/X*; do
+        if [[ -S "$xsock" ]]; then
+            export DISPLAY=":$(basename "$xsock" | sed 's/^X//')"
+            break
+        fi
+    done
+    export DISPLAY="${DISPLAY:-:0}"
+fi
+
+case "$BACKEND" in
+    wayland)
+        export SDL_VIDEODRIVER="wayland"
+        export SDL_VIDEO_DRIVER="wayland"
+        export SDL_MOUSE_RELATIVE_MODE_WARP="0"
+        ;;
+    x11)
+        export SDL_VIDEODRIVER="x11"
+        export SDL_VIDEO_DRIVER="x11"
+        export SDL_MOUSE_RELATIVE_MODE_WARP="0"
+        ;;
+    *)
+        echo "Backend inconnu: $BACKEND (utilisez 'wayland' ou 'x11')" >&2
+        exit 2
+        ;;
+esac
+
+OSU_APPIMAGE="$HOME/.local/bin/osu.AppImage"
+OSU_BIN="$HOME/.local/share/osu-discord/osu!.exe"
+
+if [[ ! -x "$OSU_BIN" ]]; then
+    mkdir -p "$(dirname "$OSU_BIN")"
+    ln -f "$OSU_APPIMAGE" "$OSU_BIN"
+fi
+
+exec "$OSU_BIN" "${ARGS[@]}"

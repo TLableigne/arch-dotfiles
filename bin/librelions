@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LOCALAPPDATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+exec "$HOME/.local/share/LibreLions/.venv/bin/python" "$HOME/.local/share/LibreLions/run_app.py" "$@"

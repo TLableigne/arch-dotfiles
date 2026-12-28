@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Reproduit exactement la detection de jeux d'arRPC (celle integree a Vesktop).
+Lance-le PENDANT que ton jeu tourne."""
+import json, os, sys
+
+DB = json.load(open(os.path.expanduser("~/.local/share/arrpc-check/detectable.json")))
+
+def procs():
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit(): continue
+        try:
+            raw = open("/proc/%s/cmdline" % pid, "r", errors="replace").read().split("\0")
+        except OSError:
+            continue
+        if raw and raw[0]:
+            out.append((int(pid), raw[0], raw[1:]))
+    return out
+
+def candidates(path):
+    t = path.lower().replace("\\", "/")
+    parts = t.split("/")
+    l = [ "/".join(parts[-c:]) for c in range(1, len(parts) + 1) ]
+    for c in list(l):
+        l += [c.replace("64", ""), c.replace(".x64", ""), c.replace("x64", ""), c.replace("_64", "")]
+    return l
+
+found, seen = [], set()
+for pid, path, args in procs():
+    l = candidates(path)
+    for e in DB:
+        for name, is_launcher in zip(e["executables"], e["launchers"]):
+            if is_launcher: continue
+            hit = name[1:] == l[0] if name.startswith(">") else any(name == y for y in l)
+            if hit and (e["name"], pid) not in seen:
+                seen.add((e["name"], pid))
+                found.append((e["name"], pid, path))
+
+if found:
+    print("arRPC DETECTERAIT :")
+    for n, pid, p in found:
+        print("  ✅ %-40s pid=%-7d %s" % (n, pid, p))
+else:
+    print("❌ arRPC ne detecte AUCUN jeu en ce moment.\n")
+    kw = [k.lower() for k in sys.argv[1:]] or ["game", "rocket", ".exe"]
+    print("Processus qui ressemblent a des jeux (mots-cles: %s) :" % ", ".join(kw))
+    for pid, path, args in procs():
+        b = os.path.basename(path.replace("\\", "/")).lower()
+        if any(k in path.lower() for k in kw):
+            print("  pid=%-7d %s" % (pid, path))
+    print("\nSi le .exe de ton jeu est la mais pas detecte, son nom n'est pas")
+    print("dans la base de Discord telle que Vesktop l'embarque.")

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+MPW=""
+trap 'unset MPW' EXIT INT TERM
+
+notify_err() {
+    printf '%s\n' "$1" >&2
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical "Bitwarden Sudo" "$1" 2>/dev/null || true
+    fi
+}
+
+# 1. Authenticate via Quickshell Polkit overlay
+pkexec true || exit 1
+
+# 2. Retrieve master password from gnome-keyring without ever printing it
+MPW="$(secret-tool lookup service bitwarden user master 2>/dev/null || true)"
+if [[ -z "$MPW" ]]; then
+    notify_err 'Mot de passe maître introuvable dans gnome-keyring. Exécute : secret-tool store --label="Bitwarden Master Password" service bitwarden user master'
+    exit 1
+fi
+
+# 3. Focus existing Bitwarden window or launch Bitwarden Desktop
+ADDR="$(hyprctl clients -j | jq -r '.[] | select(.class == "Bitwarden") | .address' | head -n 1)"
+COLD_START=0
+if [[ -n "$ADDR" ]]; then
+    hyprctl dispatch focuswindow "address:$ADDR" >/dev/null
+else
+    COLD_START=1
+    bitwarden-desktop >/dev/null 2>&1 &
+    disown
+fi
+
+# 4. Dynamically wait up to 10s for Bitwarden window to exist and hold focus
+READY=0
+for ((i = 0; i < 100; i++)); do
+    ADDR="$(hyprctl clients -j | jq -r '.[] | select(.class == "Bitwarden") | .address' | head -n 1)"
+    if [[ -n "$ADDR" ]]; then
+        ACTIVE_CLASS="$(hyprctl activewindow -j | jq -r '.class // ""')"
+        if [[ "$ACTIVE_CLASS" == "Bitwarden" ]]; then
+            READY=1
+            break
+        fi
+        hyprctl dispatch focuswindow "address:$ADDR" >/dev/null 2>&1 || true
+    fi
+    sleep 0.1
+done
+
+if [[ "$READY" -ne 1 ]]; then
+    notify_err "Délai dépassé : la fenêtre Bitwarden n'est pas devenue active."
+    exit 1
+fi
+
+# 5. Short delay so Electron focuses the master password field
+if [[ "$COLD_START" -eq 1 ]]; then
+    sleep 0.6
+else
+    sleep 0.15
+fi
+
+# Guard: abort if Bitwarden lost focus before typing
+if [[ "$(hyprctl activewindow -j | jq -r '.class // ""')" != "Bitwarden" ]]; then
+    notify_err "Bitwarden a perdu le focus avant la saisie ; opération annulée."
+    exit 1
+fi
+
+# 6. Type master password via stdin (never exposed in /proc/<pid>/cmdline) and press Return
+printf '%s' "$MPW" | wtype - -k Return
+unset MPW

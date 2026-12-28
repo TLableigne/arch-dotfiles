@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""
+Discord Rich Presence pour les jeux qu'arRPC/Vesktop ne detecte pas tout seuls.
+- CS2 (natif Linux) : presence dynamique via Game State Integration (map + score).
+- Subnautica 2 : presence simple avec minuteur (detecte par chemin d'install).
+
+Se connecte au socket local discord-ipc-0 (le pont integre a Vesktop) exactement
+comme le fait un jeu avec le SDK Discord. Une connexion par jeu, ouverte quand le
+jeu demarre, fermee quand il quitte. Ne fait rien tant que Vesktop n'est pas lance.
+"""
+import json, os, socket, struct, sys, time, threading, http.server, fcntl
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+IPC_SOCK = os.path.join(RUNTIME, "discord-ipc-0")
+GSI_PORT = 3111
+POLL = 3.0  # secondes
+
+OP_HANDSHAKE, OP_FRAME, OP_CLOSE = 0, 1, 2
+
+# ---- identifiants d'application Discord (vrais, => nom + icone officiels) -------
+CS2_APP   = "1158877933042143272"
+SUB2_APP  = "1505320535268261888"
+SOT_APP   = "1402418082366095493"  # meme id que l'auto-detection arRPC -> Discord n'affiche qu'une entree
+
+# Sea of Thieves : aucune donnee de jeu locale (presence Xbox GDK, inaccessible).
+# Enrichissement purement cosmetique : artwork + minuteur + ligne d'ambiance qui tourne.
+SOT_IMAGE = "https://cdn.cloudflare.steamstatic.com/steam/apps/1172620/header.jpg"
+SOT_AMBIANCE = [
+    "À l'abordage !", "En mer", "Chasse au trésor", "Cap sur l'horizon",
+    "En quête de butin", "Voguer sur les flots", "Une voile à l'horizon…",
+]
+SOT_REGION_FILE = os.path.expanduser("~/.local/share/game-rpc-watcher/sot_region.json")
+def sot_region():
+    """Region courante ecrite par le projet sot-region-rpc (OCR), si fraiche (<10 min)."""
+    try:
+        with open(SOT_REGION_FILE) as f:
+            d = json.load(f)
+        if time.time() - d.get("ts", 0) < 600:
+            return d.get("region")
+    except Exception:
+        pass
+    return None
+
+def sot_activity():
+    phrase = SOT_AMBIANCE[int(time.time() // 30) % len(SOT_AMBIANCE)]  # change toutes les 30 s
+    info = {"details": phrase, "large_image": SOT_IMAGE, "large_text": "Sea of Thieves"}
+    reg = sot_region()
+    if reg:
+        info["state"] = reg          # 2e ligne = region (quand l'OCR tourne)
+    return info
+
+MAP_NAMES = {
+    "de_inferno":"Inferno","de_nuke":"Nuke","de_dust2":"Dust II","de_mirage":"Mirage",
+    "de_ancient":"Ancient","de_anubis":"Anubis","de_vertigo":"Vertigo","de_overpass":"Overpass",
+    "de_train":"Train","de_cache":"Cache","de_cbble":"Cobblestone","cs_office":"Office",
+    "cs_italy":"Italy","de_dogtown":"Dogtown","ar_baggage":"Baggage","ar_shoots":"Shoots",
+}
+def pretty_map(raw):
+    if not raw: return None
+    if raw in MAP_NAMES: return MAP_NAMES[raw]
+    for p in ("de_","cs_","ar_","dz_","gd_","lobby_"):
+        if raw.startswith(p): raw = raw[len(p):]; break
+    return raw.replace("_"," ").title()
+
+# Noms de mode renvoyes par GSI (map.mode) -> libelle affiche
+MODE_NAMES = {
+    "competitive":"Compétitif", "premier":"Premier", "casual":"Décontracté",
+    "deathmatch":"Deathmatch", "gungameprogressive":"Arms Race",
+    "gungametrbomb":"Démolition", "scrimcomp2v2":"Wingman",
+    "survival":"Danger Zone", "cooperative":"Coopératif",
+    "coopmission":"Mission coop", "custom":"Personnalisé", "training":"Entraînement",
+}
+def pretty_mode(raw):
+    if not raw: return None
+    return MODE_NAMES.get(raw, raw.replace("_"," ").title())
+
+# Image affichee (grande icone). Discord telecharge l'URL cote serveur : il FAUT une URL publique.
+# Artwork CS2 par defaut (verifie). Remplis MAP_IMAGES avec des URLs par map si tu veux
+# une vraie icone de map (ex. tes propres uploads / un imgur) : cle = nom GSI ("de_inferno").
+DEFAULT_CS2_IMAGE = "https://cdn.cloudflare.steamstatic.com/steam/apps/730/header.jpg"
+# Icones par map (wiki Counter-Strike / CDN Fandom, verifie). Cle = nom GSI.
+_WIKI = "https://static.wikia.nocookie.net/cswikia/images/%s/revision/latest/scale-to-width-down/512"
+MAP_IMAGES = {
+    "de_inferno":  _WIKI % "0/0d/De_inferno_cs2.png",
+    "de_mirage":   _WIKI % "f/f5/De_mirage_cs2.png",
+    "de_nuke":     _WIKI % "d/d6/De_nuke_cs2.png",
+    "de_dust2":    _WIKI % "1/16/Cs2_dust2.png",
+    "de_ancient":  _WIKI % "5/5c/De_ancient_cs2.png",
+    "de_anubis":   _WIKI % "d/da/De_anubis_cs2.png",
+    "de_vertigo":  _WIKI % "8/88/De_vertigo_cs2.jpg",
+    "de_overpass": _WIKI % "c/cb/Overpass_CS2.png",
+    "de_train":    _WIKI % "2/2c/De_train_cs2_new.png",
+    "cs_office":   _WIKI % "f/f0/Cs2_office.png",
+    "cs_italy":    _WIKI % "2/2d/Cs_italy_cs2.png",
+}
+def map_image(raw):
+    return MAP_IMAGES.get(raw, DEFAULT_CS2_IMAGE)
+
+# ---- Game State Integration : petit serveur HTTP qui recoit l'etat de CS2 -------
+_gsi_lock = threading.Lock()
+_gsi = {"data": None, "ts": 0.0}
+
+class GSIHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(n) if n else b"{}"
+        try:
+            d = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            d = None
+        if d is not None:
+            with _gsi_lock:
+                _gsi["data"] = d; _gsi["ts"] = time.time()
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a):  # silence
+        pass
+
+def start_gsi_server():
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", GSI_PORT), GSIHandler)
+    except OSError as e:
+        print("[gsi] impossible d'ouvrir le port %d: %s" % (GSI_PORT, e), file=sys.stderr)
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+def cs2_activity():
+    """Construit l'activite CS2 (details/state/image) a partir du dernier paquet GSI."""
+    menu = {"details": "In Main Menu", "state": None,
+            "large_image": DEFAULT_CS2_IMAGE, "large_text": "Counter-Strike 2"}
+    with _gsi_lock:
+        d = _gsi["data"]; age = time.time() - _gsi["ts"]
+    if not d or age > 30:
+        return menu
+    m = d.get("map") or {}
+    name = m.get("name")
+    if not name:
+        return menu
+    ct = (m.get("team_ct") or {}).get("score", 0)
+    t  = (m.get("team_t")  or {}).get("score", 0)
+    myteam = (d.get("player") or {}).get("team")
+    if myteam == "CT": mine, theirs = ct, t
+    elif myteam == "T": mine, theirs = t, ct
+    else: mine, theirs = ct, t
+    pm = pretty_map(name) or name
+    mode = pretty_mode(m.get("mode"))
+    phase = m.get("phase")
+    details = "Match terminé" if phase == "gameover" else (mode or "In-Game")
+    return {"details": details, "state": "%s %d-%d" % (pm, mine, theirs),
+            "large_image": map_image(name), "large_text": pm}
+
+# ---- detection des process --------------------------------------------------
+def iter_procs():
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit(): continue
+        try:
+            raw = open("/proc/%s/cmdline" % pid, "rb").read().split(b"\0")
+        except OSError:
+            continue
+        parts = [p.decode("utf-8", "replace") for p in raw if p]
+        if parts:
+            yield pid, parts[0], parts
+
+def cs2_running():
+    for pid, exe, parts in iter_procs():
+        base = os.path.basename(exe.replace("\\", "/")).lower()
+        joined = " ".join(parts)
+        if base == "cs2" and "Counter-Strike Global Offensive" in joined:
+            return True
+    return False
+
+def sot_running():
+    # Le vrai process de jeu est SoTGame.exe (le launcher SeaOfThieves.exe ne compte pas).
+    for pid, exe, parts in iter_procs():
+        base = os.path.basename(exe.replace("\\", "/")).lower()
+        if base == "sotgame.exe":
+            return True
+    return False
+
+def sub2_running():
+    # Jeu pas encore installe : on matche par CHEMIN d'install (dossier .../Subnautica2/Subnautica2/Binaries/Win64/),
+    # peu importe le nom exact de l'exe UE, en excluant les process annexes (crash reporter, sous-process CEF).
+    for pid, exe, parts in iter_procs():
+        joined = " ".join(parts).replace("\\", "/")
+        if "/Subnautica2/Subnautica2/Binaries/Win64/" not in joined:
+            continue
+        base = os.path.basename(exe.replace("\\", "/")).lower()
+        if not base.endswith(".exe"):
+            continue
+        if "crash" in base or "cefsub" in base or "subprocess" in base:
+            continue
+        return True
+    return False
+
+# ---- client Discord IPC -----------------------------------------------------
+class RPC:
+    def __init__(self, app_id):
+        self.app_id = app_id
+        self.sock = None
+        self.start = None
+    def connect(self):
+        if self.sock: return True
+        if not os.path.exists(IPC_SOCK): return False
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5)
+            s.connect(IPC_SOCK)
+            self._send(s, OP_HANDSHAKE, {"v": 1, "client_id": self.app_id})
+            self._recv(s)  # DISPATCH READY
+            self.sock = s
+            self.start = int(time.time() * 1000)
+            return True
+        except Exception as e:
+            print("[rpc %s] connexion echouee: %s" % (self.app_id, e), file=sys.stderr)
+            try: s.close()
+            except Exception: pass
+            return False
+    def set_activity(self, info):
+        if not self.sock: return
+        act = {"type": 0, "timestamps": {"start": self.start}}
+        if info.get("details"): act["details"] = info["details"]
+        if info.get("state"):   act["state"] = info["state"]
+        assets = {}
+        if info.get("large_image"): assets["large_image"] = info["large_image"]
+        if info.get("large_text"):  assets["large_text"]  = info["large_text"]
+        if info.get("small_image"): assets["small_image"] = info["small_image"]
+        if info.get("small_text"):  assets["small_text"]  = info["small_text"]
+        if assets: act["assets"] = assets
+        payload = {"cmd": "SET_ACTIVITY",
+                   "args": {"pid": os.getpid(), "activity": act},
+                   "nonce": str(time.time())}
+        try:
+            self._send(self.sock, OP_FRAME, payload)
+            self._recv(self.sock)
+        except Exception as e:
+            print("[rpc %s] set_activity KO: %s" % (self.app_id, e), file=sys.stderr)
+            self.close()
+    def close(self):
+        if not self.sock: return
+        try:
+            self._send(self.sock, OP_FRAME,
+                       {"cmd": "SET_ACTIVITY", "args": {"pid": os.getpid(), "activity": None},
+                        "nonce": str(time.time())})
+        except Exception: pass
+        try: self.sock.close()
+        except Exception: pass
+        self.sock = None; self.start = None
+    @staticmethod
+    def _send(s, op, payload):
+        data = json.dumps(payload).encode()
+        s.sendall(struct.pack("<II", op, len(data)) + data)
+    @staticmethod
+    def _recv(s):
+        hdr = b""
+        while len(hdr) < 8:
+            c = s.recv(8 - len(hdr))
+            if not c: raise IOError("socket ferme")
+            hdr += c
+        op, ln = struct.unpack("<II", hdr)
+        buf = b""
+        while len(buf) < ln:
+            c = s.recv(ln - len(buf))
+            if not c: raise IOError("socket ferme")
+            buf += c
+        return op, json.loads(buf or b"{}")
+
+# ---- jeux enrichis (cosmetique : grande image Steam + minuteur de session) ---
+# Pas de donnee de jeu locale -> juste l'artwork + le timer. app = id Discord (= id
+# de l'auto-detection arRPC, donc une seule entree, l'enrichi gagne le dedoublonnage).
+_STEAM = "https://cdn.cloudflare.steamstatic.com/steam/apps/%s/header.jpg"
+# NB: Cyberpunk 2077 et Satisfactory retires -> ils ont leur RPC riche via MOD in-game
+# (CP77RPC2 / FG_DiscordRP), avec leur propre app id. Les remettre ici = double entree.
+ENRICHED = [
+    {"app": "359510249486417920",  "name": "The Witcher 3",         "exes": ["witcher3.exe"],                      "img": _STEAM % "292030"},
+    {"app": "1237101681695522867", "name": "Hades II",              "exes": ["hades2.exe"],                        "img": _STEAM % "1145350"},
+    {"app": "356877880938070016",  "name": "Rocket League",         "exes": ["rocketleague.exe"],                  "img": _STEAM % "252950"},
+    {"app": "1276737795012165766", "name": "Deadlock",              "exes": ["deadlock.exe"],                      "img": _STEAM % "1422450"},
+    {"app": "1402418714716143646", "name": "Grand Theft Auto V",    "exes": ["gta5.exe", "gta5_enhanced.exe"],     "img": _STEAM % "271590"},
+    {"app": "1357429516900761620", "name": "The Last of Us Part II", "exes": ["tlou-ii.exe"],                      "img": _STEAM % "2531310"},
+    {"app": "1432419613165228174", "name": "ARC Raiders",           "exes": ["pioneergame.exe"],                   "img": _STEAM % "1808500"},
+]
+
+_pb_cache = {"set": frozenset(), "ts": 0.0}
+def proc_basenames():
+    """Ensemble des basenames de process, cache 1 s (evite de rescanner /proc par jeu)."""
+    if time.time() - _pb_cache["ts"] > 1.0:
+        _pb_cache["set"] = frozenset(
+            os.path.basename(exe.replace("\\", "/")).lower() for _, exe, _ in iter_procs())
+        _pb_cache["ts"] = time.time()
+    return _pb_cache["set"]
+
+def make_running(exes):
+    want = set(e.lower() for e in exes)
+    return lambda: bool(proc_basenames() & want)
+
+def make_activity(name, img):
+    return lambda: {"large_image": img, "large_text": name}
+
+# ---- boucle principale ------------------------------------------------------
+def main():
+    lock = open("/tmp/game-rpc-watcher-%d.lock" % os.getuid(), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Deja lance.", file=sys.stderr); sys.exit(0)
+
+    start_gsi_server()
+    games = {
+        "cs2":  {"rpc": RPC(CS2_APP),  "running": cs2_running,  "activity": cs2_activity},
+        "sot":  {"rpc": RPC(SOT_APP),  "running": sot_running,  "activity": sot_activity},
+        "sub2": {"rpc": RPC(SUB2_APP), "running": sub2_running,
+                 "activity": lambda: {"details": "Exploration"}},
+    }
+    for e in ENRICHED:
+        games["e_" + e["app"]] = {"rpc": RPC(e["app"]),
+                                  "running": make_running(e["exes"]),
+                                  "activity": make_activity(e["name"], e["img"])}
+    while True:
+        for name, g in games.items():
+            up = False
+            try: up = g["running"]()
+            except Exception as e: print("[%s] scan KO: %s" % (name, e), file=sys.stderr)
+            rpc = g["rpc"]
+            if up:
+                if rpc.connect():
+                    rpc.set_activity(g["activity"]())
+            else:
+                if rpc.sock:
+                    rpc.close()
+        time.sleep(POLL)
+
+if __name__ == "__main__":
+    main()

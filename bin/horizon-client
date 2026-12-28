@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REAL_HOME="$HOME"
+PREFIX="$REAL_HOME/.local/opt/omnissa-horizon-client"
+OMNISSA_HOME="$REAL_HOME/.local/share/omnissa-home"
+CACHE_TARGET="$(readlink -f "$REAL_HOME/.cache")"
+mkdir -p "$OMNISSA_HOME"/{.config,.local,.cache,Downloads,Documents}
+export DISPLAY="${DISPLAY:-:0}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+exec bwrap \
+  --dev-bind / / \
+  --overlay-src "$PREFIX/usr" \
+  --overlay-src /usr \
+  --ro-overlay /usr \
+  --bind "$OMNISSA_HOME" "$REAL_HOME" \
+  --bind "$REAL_HOME/.config" "$REAL_HOME/.config" \
+  --bind "$REAL_HOME/.local" "$REAL_HOME/.local" \
+  --bind "$CACHE_TARGET" "$REAL_HOME/.cache" \
+  --bind "$REAL_HOME/Downloads" "$REAL_HOME/Downloads" \
+  --bind "$REAL_HOME/Documents" "$REAL_HOME/Documents" \
+  /usr/bin/horizon-client "$@"

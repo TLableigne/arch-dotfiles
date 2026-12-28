@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+export LARP_LINUX_DATA="/mnt/games/gta6/larp-data"
+export LARP_DATA_DIR="/mnt/games/gta6/larp-data/data"
+exec /mnt/games/gta6/save-garage/SaveGarage --open "$@"
