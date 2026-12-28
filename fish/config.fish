@@ -19,7 +19,7 @@ if status is-interactive
     starship init fish | source
 
     # --- Aliases ---
-    alias ls='ls -a --color=auto'
+    alias ls='ls --color=auto'
     alias ll='ls -alF'
     alias la='ls -A'
     alias l='ls -CF'
@@ -96,13 +96,13 @@ if status is-interactive
         end
     end
 
-    function info --description "Lance btop et nvtop en split vertical dans tmux"
-        if not command -v tmux >/dev/null 2>&1
-            echo "tmux n'est pas installé. Lancez : sudo pacman -S tmux"
+    function info --description "Lance btop (monitoring système et GPU)"
+        if not command -v btop >/dev/null 2>&1
+            echo "btop n'est pas installé. Lancez : sudo pacman -S btop"
             return 1
         end
 
-        tmux new-session 'btop' \; split-window -v 'nvtop' \; set -g mouse on
+        btop $argv
     end
 
     function create-dual-repo --description "Crée et configure un double dépôt GitHub (NightGx + TLableigne)"
@@ -140,16 +140,20 @@ if status is-interactive
         git remote -v
     end
 
-    function ssh-server
+    function ssh-server --description "Permet une connexion ssh avec mon serveur"
         ssh -t server 'exec bash --rcfile <(echo "source ~/.bashrc; PS1=\"\[\e[38;5;220m\]\u@\h\[\e[0m\]:\[\e[38;5;39m\]\w\[\e[0m\]\\$ \"")'
     end
 end
 
 # ==============================================================================
-# AUTOSTART HYPRLAND (TTY1)
+# AUTOSTART HYPRLAND (TTY1 - autologin + lockscreen Quickshell)
 # ==============================================================================
-if status is-login
-    if test -z "$WAYLAND_DISPLAY" -a "$XDG_VTNR" = 1
+if status is-login; and status is-interactive
+    if test -z "$WAYLAND_DISPLAY" -a -z "$DISPLAY" -a "$XDG_VTNR" = 1 -a "$XDG_SESSION_TYPE" = "tty"
         exec start-hyprland
     end
 end
+
+
+# Added by Antigravity CLI installer
+set -gx PATH "$HOME/.local/bin" $PATH
