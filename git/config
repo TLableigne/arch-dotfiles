@@ -31,10 +31,10 @@
 # Configuration conditionnelle selon les dossiers de travail
 # (Permet de basculer automatiquement le bon email pour Thomas / IUT)
 [includeIf "gitdir:~/github_backup_TLableigne/"]
-    path = ~/.gitconfig-work
+    path = ~/.config/git/config-work
 # 
 # [includeIf "gitdir:~/iut/"]
-#     path = ~/.gitconfig-iut
+#     path = ~/.config/git/config-iut
 [credential "https://github.com"]
 	helper = 
 	helper = !/usr/bin/gh auth git-credential
