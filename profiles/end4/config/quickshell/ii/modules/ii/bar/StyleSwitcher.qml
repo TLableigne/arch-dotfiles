@@ -43,11 +43,11 @@ Item {
             color: Appearance.colors.colOnLayer2
         }
 
-        StyledToolTip {
+/*        StyledToolTip {
             text: root.profileDescription.length > 0
                 ? qsTr("Style: %1\n%2").arg(root.profileDisplay).arg(root.profileDescription)
                 : qsTr("Style: %1").arg(root.profileDisplay)
-        }
+        }*/
     }
 
     FileView {
@@ -63,6 +63,7 @@ Item {
     }
 
     function parseState(raw: string): void {
+        if (!raw || raw.trim().length === 0) return;
         try {
             const data = JSON.parse(raw);
             root.profileName = data.name ?? "";

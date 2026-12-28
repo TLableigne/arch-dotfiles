@@ -27,25 +27,39 @@ IFS=$'\n'
 colorlist=($colornames)     # Array of color names
 colorvalues=($colorstrings) # Array of color values
 
-apply_kitty() {  
+apply_kitty() {
   # Check if terminal escape sequence template exists
   if [ ! -f "$SCRIPT_DIR/terminal/kitty-theme.conf" ]; then
     echo "Template file not found for Kitty theme. Skipping that."
     return
   fi
-  # Copy template
-  mkdir -p "$STATE_DIR"/user/generated/terminal
-  cp "$SCRIPT_DIR/terminal/kitty-theme.conf" "$STATE_DIR"/user/generated/terminal/kitty-theme.conf
-  # Apply colors
-  for i in "${!colorlist[@]}"; do
-    sed -i "s/${colorlist[$i]} #/${colorvalues[$i]#\#}/g" "$STATE_DIR"/user/generated/terminal/kitty-theme.conf
-  done
 
-  # Reload
-  if ! pgrep -f kitty >/dev/null; then
-    return
-  fi
-  kill -SIGUSR1 $(pidof kitty)
+  mkdir -p "$STATE_DIR"/user/generated/terminal
+  local lock_file="$STATE_DIR/user/generated/terminal/.kitty-theme.lock"
+  local target_file="$STATE_DIR/user/generated/terminal/kitty-theme.conf"
+
+  (
+    flock -x 9 || return 1
+    local tmp_file
+    tmp_file="$(mktemp "$STATE_DIR/user/generated/terminal/.kitty-theme.conf.XXXXXX")" || return 1
+    if ! cp "$SCRIPT_DIR/terminal/kitty-theme.conf" "$tmp_file"; then
+      rm -f "$tmp_file"
+      return 1
+    fi
+    # Apply colors on temp file before atomic swap
+    for i in "${!colorlist[@]}"; do
+      sed -i "s/${colorlist[$i]} #/${colorvalues[$i]#\#}/g" "$tmp_file"
+    done
+    chmod 0644 "$tmp_file"
+    mv -f "$tmp_file" "$target_file"
+
+    # Reload running kitty instances cleanly if any exist
+    local kitty_pids
+    kitty_pids="$(pidof kitty 2>/dev/null || true)"
+    if [ -n "$kitty_pids" ]; then
+      kill -SIGUSR1 $kitty_pids 2>/dev/null || true
+    fi
+  ) 9>"$lock_file"
 }
 
 apply_anyterm() {

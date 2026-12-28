@@ -12,7 +12,8 @@ SCHEMES = [
     "scheme-monochrome",
     "scheme-neutral",
     "scheme-rainbow",
-    "scheme-tonal-spot"
+    "scheme-tonal-spot",
+    "scheme-vibrant"
 ]
 
 def image_colorfulness(image):
@@ -30,10 +31,10 @@ def image_colorfulness(image):
 # scheme-content respects the image's colors very well, but it might
 # look too saturated, so we only use it for not very colorful images to be safe
 def pick_scheme(colorfulness):
-    if colorfulness < 40:
-        return "scheme-neutral"
+    if colorfulness < 10:
+        return "scheme-monochrome"
     else:
-        return "scheme-tonal-spot"
+        return "scheme-fidelity"
 
 def load_and_resize_image(img_path, max_dim=128):
     img = cv2.imread(img_path)
@@ -52,12 +53,12 @@ def main():
         colorfulness_mode = True
         args.remove('--colorfulness')
     if len(args) < 1:
-        print("scheme-tonal-spot")
+        print("scheme-fidelity")
         sys.exit(1)
     img_path = args[0]
     img = load_and_resize_image(img_path)
     if img is None:
-        print("scheme-tonal-spot")
+        print("scheme-fidelity")
         sys.exit(1)
     colorfulness = image_colorfulness(img)
     if colorfulness_mode:
